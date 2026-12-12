@@ -1357,9 +1357,7 @@ impl ScuApp {
                 "NA0;",
                 "RF0;",
                 "NL0;",
-                "NL1;",
                 "RL0;",
-                "RL1;",
                 "GT0;",
                 "PA0;",
                 "RA0;",
@@ -1492,11 +1490,12 @@ impl ScuApp {
             .vfo_switch_ignore_until
             .is_some_and(|until| Instant::now() < until);
         let command = scu_cat::split(text).map(|frame| frame.command);
-        // Drop the crossed pre/post-switch `SH`/`IS` frames (those commands are
-        // P1=0-fixed on the FTDX10 and get broadcast for whichever VFO is
-        // operating). `MD` is per-VFO and tagged with the VFO it describes, so
-        // its answers are never ambiguous and are applied normally.
-        if settling && matches!(command, Some("SH" | "IS")) {
+        // Drop the crossed pre/post-switch `SH`/`IS`/`NL`/`RL` frames (those
+        // commands are P1=0-fixed on the FTDX10 and get broadcast for whichever
+        // VFO is operating, so a stale one would be filed under the new VFO).
+        // `MD` is per-VFO and tagged with the VFO it describes, so its answers
+        // are never ambiguous and are applied normally.
+        if settling && matches!(command, Some("SH" | "IS" | "NL" | "RL")) {
             return;
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -2002,7 +2001,7 @@ impl ScuApp {
         self.vfo_switch_ignore_until = None;
         let cf = if self.rx_sub { "CF101;" } else { "CF001;" };
         if let Some(handle) = &self.handle {
-            for command in ["MD0;", "MD1;", "FT;", "SH0;", "IS0;", cf] {
+            for command in ["MD0;", "MD1;", "FT;", "SH0;", "IS0;", "NL0;", "RL0;", cf] {
                 handle.send_cat(command);
             }
             // The native scope follows a *tune*, not the CAT VFO select, so
@@ -2172,20 +2171,28 @@ impl ScuApp {
     }
 
     /// Set the noise blanker level (`NL`) for the active VFO.
+    ///
+    /// `NL` is P1=0-fixed on the FTDX10, so it always addresses the VFO the
+    /// radio is operating (the one selected with `VS`); only the cached state
+    /// is kept per VFO here.
     fn set_noise_blanker_level(&mut self, level: u8) {
         let sub = self.rx_sub;
         self.noise_blanker_level[sub as usize] = level;
         if let Some(handle) = &self.handle {
-            handle.send_cat(&scu_cat::set_noise_blanker_level(sub, level));
+            handle.send_cat(&scu_cat::set_noise_blanker_level(level));
         }
     }
 
     /// Set the noise reduction (DNR) level (`RL`) for the active VFO.
+    ///
+    /// `RL` is P1=0-fixed on the FTDX10, so it always addresses the VFO the
+    /// radio is operating (the one selected with `VS`); only the cached state
+    /// is kept per VFO here.
     fn set_noise_reduction_level(&mut self, level: u8) {
         let sub = self.rx_sub;
         self.noise_reduction_level[sub as usize] = level;
         if let Some(handle) = &self.handle {
-            handle.send_cat(&scu_cat::set_noise_reduction_level(sub, level));
+            handle.send_cat(&scu_cat::set_noise_reduction_level(level));
         }
     }
 

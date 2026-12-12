@@ -358,15 +358,20 @@ pub const NOISE_BLANKER_LEVEL_MAX: u8 = 20;
 /// Maximum noise reduction (DNR) level (`RL`, 1-15).
 pub const NOISE_REDUCTION_LEVEL_MAX: u8 = 15;
 
-/// Build a "set noise blanker level" command (`NL` + VFO + three digits).
-pub fn set_noise_blanker_level(sub: bool, level: u8) -> String {
+/// Build a "set noise blanker level" command (`NL0` + three digits).
+///
+/// The FTDX10 `NL` command has P1 fixed at `0`; it always addresses the
+/// operating VFO (`NL1...` is rejected, so the level never changes on VFO-B).
+pub fn set_noise_blanker_level(level: u8) -> String {
     let level = level.clamp(1, NOISE_BLANKER_LEVEL_MAX);
-    format!("NL{}{level:03};", sub as u8)
+    format!("NL0{level:03};")
 }
 
-/// Build a "read noise blanker level" command (`NL0;` / `NL1;`).
-pub fn read_noise_blanker_level(sub: bool) -> String {
-    format!("NL{};", sub as u8)
+/// Build a "read noise blanker level" command (`NL0;`).
+///
+/// `NL` reads the operating VFO only; P1 is fixed at `0`.
+pub fn read_noise_blanker_level() -> &'static str {
+    "NL0;"
 }
 
 /// Parse the noise blanker level from an `NL0NNN;` response.
@@ -374,15 +379,20 @@ pub fn parse_noise_blanker_level(frame: &str) -> Option<u8> {
     parse_indexed_u8(frame, "NL", NOISE_BLANKER_LEVEL_MAX)
 }
 
-/// Build a "set noise reduction (DNR) level" command (`RL` + VFO + two digits).
-pub fn set_noise_reduction_level(sub: bool, level: u8) -> String {
+/// Build a "set noise reduction (DNR) level" command (`RL0` + two digits).
+///
+/// The FTDX10 `RL` command has P1 fixed at `0`; it always addresses the
+/// operating VFO (`RL1nn;` is rejected, so the level never changes on VFO-B).
+pub fn set_noise_reduction_level(level: u8) -> String {
     let level = level.clamp(1, NOISE_REDUCTION_LEVEL_MAX);
-    format!("RL{}{level:02};", sub as u8)
+    format!("RL0{level:02};")
 }
 
-/// Build a "read noise reduction level" command (`RL0;` / `RL1;`).
-pub fn read_noise_reduction_level(sub: bool) -> String {
-    format!("RL{};", sub as u8)
+/// Build a "read noise reduction level" command (`RL0;`).
+///
+/// `RL` reads the operating VFO only; P1 is fixed at `0`.
+pub fn read_noise_reduction_level() -> &'static str {
+    "RL0;"
 }
 
 /// Parse the noise reduction level from an `RL0NN;` response.
@@ -2401,20 +2411,19 @@ mod tests {
 
     #[test]
     fn build_and_parse_dsp_levels() {
-        assert_eq!(set_noise_blanker_level(false, 10), "NL0010;");
-        assert_eq!(set_noise_blanker_level(true, 5), "NL1005;");
-        assert_eq!(set_noise_blanker_level(false, 99), "NL0020;");
-        assert_eq!(read_noise_blanker_level(false), "NL0;");
-        assert_eq!(read_noise_blanker_level(true), "NL1;");
+        // `NL`/`RL` P1 is `0: Fixed` on the FTDX10 (they address the operating
+        // VFO), so VFO-B requests must not smuggle a `1` into P1.
+        assert_eq!(set_noise_blanker_level(10), "NL0010;");
+        assert_eq!(set_noise_blanker_level(99), "NL0020;");
+        assert_eq!(read_noise_blanker_level(), "NL0;");
         assert_eq!(parse_noise_blanker_level("NL0010;"), Some(10));
         assert_eq!(parse_noise_blanker_level("NL1005;"), Some(5));
         assert_eq!(parse_noise_blanker_level("NR01;"), None);
 
-        assert_eq!(set_noise_reduction_level(false, 1), "RL001;");
-        assert_eq!(set_noise_reduction_level(true, 15), "RL115;");
-        assert_eq!(set_noise_reduction_level(false, 99), "RL015;");
-        assert_eq!(read_noise_reduction_level(false), "RL0;");
-        assert_eq!(read_noise_reduction_level(true), "RL1;");
+        assert_eq!(set_noise_reduction_level(1), "RL001;");
+        assert_eq!(set_noise_reduction_level(15), "RL015;");
+        assert_eq!(set_noise_reduction_level(99), "RL015;");
+        assert_eq!(read_noise_reduction_level(), "RL0;");
         assert_eq!(parse_noise_reduction_level("RL001;"), Some(1));
         assert_eq!(parse_noise_reduction_level("RL115;"), Some(15));
         assert_eq!(parse_noise_reduction_level("RM001;"), None);
