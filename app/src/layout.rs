@@ -46,6 +46,7 @@ pub enum Pane {
     CatServer,
     Vox,
     Antenna,
+    VoiceTx,
     /// Catch-all for a pane that this build no longer knows about. Layout
     /// files that mention a removed panel still deserialize instead of failing
     /// wholesale; the loader strips these before the tree is rendered.
@@ -55,7 +56,7 @@ pub enum Pane {
 
 impl Pane {
     /// Catalogue, in menu order.
-    pub const ALL: [Pane; 18] = [
+    pub const ALL: [Pane; 19] = [
         Pane::VfoA,
         Pane::VfoB,
         Pane::Operate,
@@ -74,6 +75,7 @@ impl Pane {
         Pane::CatServer,
         Pane::Vox,
         Pane::Antenna,
+        Pane::VoiceTx,
     ];
 
     pub fn title(self) -> &'static str {
@@ -96,13 +98,17 @@ impl Pane {
             Pane::CatServer => "Radio Server (CAT)",
             Pane::Vox => "VOX",
             Pane::Antenna => "Antenna",
+            Pane::VoiceTx => "Record & TX",
             Pane::Unsupported => "Unsupported",
         }
     }
 
     /// Panels that only exist in the native build.
     pub fn native_only(self) -> bool {
-        matches!(self, Pane::CatServer | Pane::Vox | Pane::Antenna)
+        matches!(
+            self,
+            Pane::CatServer | Pane::Vox | Pane::Antenna | Pane::VoiceTx
+        )
     }
 
     /// Whether this panel can be shown on the current host.
@@ -158,6 +164,7 @@ pub fn default_tree() -> Tree<Pane> {
             Pane::CatServer,
             Pane::Vox,
             Pane::Antenna,
+            Pane::VoiceTx,
         ],
     );
     let left = linear(

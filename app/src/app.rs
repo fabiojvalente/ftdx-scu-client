@@ -9,8 +9,16 @@ use web_time::Instant;
 use std::path::PathBuf;
 
 use eframe::egui;
+#[cfg(not(target_arch = "wasm32"))]
+use scu_audio::clip::decode_file;
+#[cfg(not(target_arch = "wasm32"))]
+use scu_audio::file_tx::FileTx;
 use scu_audio::input::{MicConfig, MicInput, TxAudioSink};
 use scu_audio::output::{AudioOutput, AudioSink};
+#[cfg(not(target_arch = "wasm32"))]
+use scu_audio::preview::Preview;
+#[cfg(not(target_arch = "wasm32"))]
+use scu_audio::record::Recorder;
 #[cfg(not(target_arch = "wasm32"))]
 use scu_audio::vox::{Vox, VoxConfig};
 use scu_cat::{
@@ -28,8 +36,14 @@ use crate::layout::{self, LayoutsFile, Pane};
 use crate::meter::{scale_for, LinearMeter};
 use crate::shortcuts;
 use crate::theme;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::voicetx::{
+    format_duration, new_recording_path, Playback, PlaybackPhase, PreviewSession,
+};
 use crate::waterfall::Waterfall;
 use crate::widgets;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::widgets::{Icon, IconButton};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::cat_server::CatServerState;
@@ -178,6 +192,15 @@ pub struct AppSettings {
     /// Connect to the radio automatically when the app starts.
     #[serde(default)]
     pub auto_connect: bool,
+    /// Playback gain for voice-message files.
+    #[serde(default = "default_mic_capture_gain")]
+    pub voice_tx_gain: f32,
+    /// PTT lead-in before the first voice-message packet (ms).
+    #[serde(default = "default_voice_lead_ms")]
+    pub voice_tx_lead_ms: u32,
+    /// Silence tail after the last voice-message packet (ms).
+    #[serde(default = "default_voice_tail_ms")]
+    pub voice_tx_tail_ms: u32,
 }
 
 impl Default for AppSettings {
@@ -226,8 +249,19 @@ impl Default for AppSettings {
             antenna_poll_secs: default_antenna_poll_secs(),
             ptt_hotkey: None,
             auto_connect: false,
+            voice_tx_gain: default_mic_capture_gain(),
+            voice_tx_lead_ms: default_voice_lead_ms(),
+            voice_tx_tail_ms: default_voice_tail_ms(),
         }
     }
+}
+
+fn default_voice_lead_ms() -> u32 {
+    300
+}
+
+fn default_voice_tail_ms() -> u32 {
+    250
 }
 
 fn default_vox_threshold() -> u16 {
@@ -608,6 +642,9 @@ pub struct ScuApp {
     /// Last observed external-PTT state, to detect rigctld key-ups.
     #[cfg(not(target_arch = "wasm32"))]
     external_ptt_seen: bool,
+    /// Voice-message playlist, playback state and recorder dialog.
+    #[cfg(not(target_arch = "wasm32"))]
+    voice_tx: crate::voicetx::VoiceTxState,
 
     last_poll: Instant,
 }
@@ -763,6 +800,8 @@ impl ScuApp {
             cat_server: CatServerState::new(),
             #[cfg(not(target_arch = "wasm32"))]
             external_ptt_seen: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            voice_tx: crate::voicetx::VoiceTxState::new(),
             last_poll: Instant::now(),
         }
     }
@@ -850,6 +889,8 @@ impl ScuApp {
     /// the radio even when the local `ptt` flag was never set.
     fn stop_tx(&mut self) {
         let was_keyed = self.tx_keyed();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.cancel_voice_tx("");
         self.ptt = false;
         #[cfg(not(target_arch = "wasm32"))]
         self.vox.reset();
@@ -1114,7 +1155,7 @@ impl ScuApp {
             self.settings.vox_enabled = enabled;
             if !enabled {
                 self.vox.reset();
-                self.set_ptt(self.manual_ptt(ui.ctx()));
+                self.set_ptt(self.manual_ptt(ui.ctx()) || self.voice_tx_keyed());
             }
             save_settings(&self.settings);
         }
@@ -1231,7 +1272,13 @@ impl ScuApp {
     }
 
     /// Gate the active TX capture source on the transmit state.
+    ///
+    /// While a voice message is playing the microphone must stay gated off so
+    /// the two audio sources never mix on air.
     fn sync_tx_sources(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let keyed = self.tx_keyed() && !self.voice_tx_keyed();
+        #[cfg(target_arch = "wasm32")]
         let keyed = self.tx_keyed();
         if let Some(input) = &self.tx_input {
             input.set_enabled(keyed);
@@ -1295,11 +1342,15 @@ impl ScuApp {
         self.vox_last = now;
 
         let manual = self.manual_ptt(ctx);
-        if !self.settings.vox_enabled || self.handle.is_none() {
+        // A voice-message playback owns the transmitter: VOX must not key from
+        // ambient audio during the message, and must not keep the radio keyed
+        // once it ends.
+        let voice_keyed = self.voice_tx_keyed();
+        if !self.settings.vox_enabled || self.handle.is_none() || voice_keyed {
             if self.vox.keyed() {
                 self.vox.reset();
             }
-            self.set_ptt(manual);
+            self.set_ptt(manual || voice_keyed);
             return;
         }
 
@@ -2934,6 +2985,725 @@ impl ScuApp {
         }
     }
 
+    // ---- Voice TX (recorded message playback) --------------------------------
+
+    /// Whether a voice-message playback currently owns the transmitter.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn voice_tx_keyed(&self) -> bool {
+        self.voice_tx.playback.is_some()
+    }
+
+    /// Advance the voice-message state machine and pick up dropped files.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn tick_voice_tx(&mut self, ctx: &egui::Context) {
+        // Files dropped anywhere on the window are added to the playlist.
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            let mut added = 0;
+            let mut rejected = 0;
+            for path in dropped {
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if matches!(ext.as_str(), "wav" | "wave" | "flac") {
+                    if self.voice_tx.add_audio_path(path) {
+                        added += 1;
+                    }
+                } else {
+                    rejected += 1;
+                }
+            }
+            if added > 0 {
+                self.voice_tx.playlist.save();
+                self.voice_tx.status = format!("Added {added} message(s).");
+            }
+            if rejected > 0 {
+                self.voice_tx.status =
+                    format!("Ignored {rejected} unsupported file(s) (use WAV or FLAC).");
+            }
+        }
+
+        // Local preview monitoring (independent of the radio session).
+        if let Some(session) = &self.voice_tx.preview {
+            session.preview.set_volume(self.settings.volume);
+            session.preview.set_gain(self.settings.voice_tx_gain);
+        }
+        if self
+            .voice_tx
+            .preview
+            .as_ref()
+            .is_some_and(|s| s.preview.done())
+        {
+            let name = self
+                .voice_tx
+                .preview
+                .as_ref()
+                .and_then(|s| self.voice_tx.playlist.entries.get(s.index))
+                .map(|entry| entry.display_name())
+                .unwrap_or_default();
+            self.stop_preview(&format!("Preview finished {name}"));
+        }
+
+        if self.voice_tx.playback.is_none() {
+            return;
+        }
+        // Safety handover: a manual or external key-up takes over from a playing
+        // message instead of mixing with it.
+        if self.manual_ptt(ctx) || self.cat_server.external_ptt_active() {
+            self.cancel_voice_tx("Interrupted: transmitter keyed manually");
+            return;
+        }
+        if self.handle.is_none() {
+            self.cancel_voice_tx("");
+            return;
+        }
+
+        let now = Instant::now();
+        let mut start_clip = None;
+        let mut finished = false;
+        if let Some(pb) = &mut self.voice_tx.playback {
+            match &pb.phase {
+                PlaybackPhase::LeadIn { until } if now >= *until => {
+                    start_clip = pb.prepared.take();
+                    if start_clip.is_none() {
+                        finished = true;
+                    }
+                }
+                PlaybackPhase::Streaming(tx) if tx.done() => finished = true,
+                _ => {}
+            }
+        }
+        if let Some(clip) = start_clip {
+            let Some(handle) = self.handle.clone() else {
+                self.cancel_voice_tx("");
+                return;
+            };
+            let sink: TxAudioSink = Box::new(move |body: &[u8]| handle.send_tx_audio(body));
+            let tx = FileTx::start(
+                clip,
+                self.settings.voice_tx_gain,
+                self.settings.voice_tx_tail_ms,
+                sink,
+            );
+            if let Some(pb) = &mut self.voice_tx.playback {
+                pb.phase = PlaybackPhase::Streaming(tx);
+            }
+        } else if finished {
+            let name = self
+                .voice_tx
+                .playback
+                .as_ref()
+                .and_then(|pb| self.voice_tx.playlist.entries.get(pb.index))
+                .map(|entry| entry.display_name())
+                .unwrap_or_default();
+            self.cancel_voice_tx(&format!("Finished {name}"));
+        }
+    }
+
+    /// Key the transmitter and queue a playlist entry for transmission.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_voice_tx(&mut self, index: usize) {
+        if self.voice_tx.playback.is_some() {
+            return;
+        }
+        if self.handle.is_none() {
+            self.voice_tx.status = "Connect to the radio first.".into();
+            return;
+        }
+        if self.tx_keyed() {
+            self.voice_tx.status = "Release PTT before transmitting a message.".into();
+            return;
+        }
+        let Some(entry) = self.voice_tx.playlist.entries.get(index).cloned() else {
+            return;
+        };
+        let path = entry.path_buf();
+        if !path.is_file() {
+            self.voice_tx.status = format!("Missing file: {}", path.display());
+            return;
+        }
+        match decode_file(&path) {
+            Ok(clip) => {
+                let prepared = clip.into_prepared();
+                if prepared.frames() == 0 {
+                    self.voice_tx.status = "File contains no audio.".into();
+                    return;
+                }
+                let audio_frames = prepared.frames() as u64;
+                let lead_ms = self.settings.voice_tx_lead_ms as u64;
+                self.stop_preview("");
+                self.voice_tx.playback = Some(Playback {
+                    index,
+                    prepared: Some(prepared),
+                    phase: PlaybackPhase::LeadIn {
+                        until: Instant::now() + Duration::from_millis(lead_ms),
+                    },
+                    audio_frames,
+                });
+                self.voice_tx.status = format!("Transmitting {}...", entry.display_name());
+                self.push_log(format!("> TX voice message: {}", entry.display_name()));
+            }
+            Err(e) => {
+                self.voice_tx.status = format!("Cannot play {}: {e}", entry.display_name());
+            }
+        }
+    }
+
+    /// Stop any voice-message playback and optionally set the status line.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn cancel_voice_tx(&mut self, message: &str) {
+        if let Some(mut pb) = self.voice_tx.playback.take() {
+            if let PlaybackPhase::Streaming(tx) = &mut pb.phase {
+                tx.stop();
+            }
+            self.voice_tx.status = message.to_string();
+        }
+    }
+
+    /// Play a playlist entry locally through the RX output without keying TX.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_preview(&mut self, index: usize) {
+        self.stop_preview("");
+        let Some(entry) = self.voice_tx.playlist.entries.get(index).cloned() else {
+            return;
+        };
+        let path = entry.path_buf();
+        if !path.is_file() {
+            self.voice_tx.status = format!("Missing file: {}", path.display());
+            return;
+        }
+        match decode_file(&path) {
+            Ok(clip) => {
+                let prepared = clip.into_prepared();
+                if prepared.frames() == 0 {
+                    self.voice_tx.status = "File contains no audio.".into();
+                    return;
+                }
+                match Preview::start(
+                    prepared,
+                    self.settings.voice_tx_gain,
+                    self.settings.volume,
+                    self.settings.rx_device.clone(),
+                ) {
+                    Ok(preview) => {
+                        self.voice_tx.preview = Some(PreviewSession { index, preview });
+                        self.voice_tx.status =
+                            format!("Previewing {} (local only)", entry.display_name());
+                    }
+                    Err(e) => {
+                        self.voice_tx.status = format!("Preview unavailable: {e}");
+                    }
+                }
+            }
+            Err(e) => {
+                self.voice_tx.status = format!("Cannot play {}: {e}", entry.display_name());
+            }
+        }
+    }
+
+    /// Stop local preview monitoring and optionally set the status line.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn stop_preview(&mut self, message: &str) {
+        if let Some(mut session) = self.voice_tx.preview.take() {
+            session.preview.stop();
+            self.voice_tx.status = message.to_string();
+        }
+    }
+
+    /// Voice TX panel: playlist, playback controls and the record dialog opener.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn pane_voice_tx(&mut self, ui: &mut egui::Ui) {
+        theme::section(ui, "Record & TX");
+        ui.label(
+            egui::RichText::new(
+                "Transmit pre-recorded WAV/FLAC messages on air using the current mode. \
+                 Starting a message keys the transmitter.",
+            )
+            .small()
+            .color(theme::text_faint()),
+        );
+
+        let mut start: Option<usize> = None;
+        let mut stop = false;
+        let mut remove: Option<usize> = None;
+        let mut preview_play: Option<usize> = None;
+        let mut preview_stop = false;
+
+        ui.horizontal_wrapped(|ui| {
+            if IconButton::new(Icon::Add)
+                .tooltip("Add WAV or FLAC files to the playlist (or drop them on the window)")
+                .show(ui)
+                .clicked()
+            {
+                if let Some(files) = rfd::FileDialog::new()
+                    .add_filter("Audio (WAV, FLAC)", &["wav", "flac", "wave"])
+                    .pick_files()
+                {
+                    let added = self.voice_tx.add_paths(files);
+                    if added > 0 {
+                        self.voice_tx.playlist.save();
+                        self.voice_tx.status = format!("Added {added} message(s).");
+                    }
+                }
+            }
+            if IconButton::new(Icon::Record)
+                .tooltip("Record a message")
+                .show(ui)
+                .clicked()
+            {
+                self.voice_tx.show_record_dialog = true;
+                if self.voice_tx.record_device.is_none() {
+                    self.voice_tx.record_device = self.settings.mic_device.clone();
+                }
+                self.tx_input_devices = MicInput::devices();
+            }
+        });
+
+        if !self.voice_tx.status.is_empty() {
+            ui.label(
+                egui::RichText::new(&self.voice_tx.status)
+                    .small()
+                    .color(theme::text_faint()),
+            );
+        }
+
+        let mut gain = self.settings.voice_tx_gain;
+        let response = ui.add(
+            egui::Slider::new(&mut gain, 0.0..=4.0)
+                .text("Playback gain")
+                .logarithmic(true),
+        );
+        let wheeled = widgets::scroll_value(ui, &response, &mut gain, 0.05, 0.0, 4.0);
+        if response.changed() || wheeled {
+            self.settings.voice_tx_gain = gain;
+            if let Some(PlaybackPhase::Streaming(tx)) =
+                self.voice_tx.playback.as_ref().map(|p| &p.phase)
+            {
+                tx.set_gain(gain);
+            }
+            if let Some(session) = &self.voice_tx.preview {
+                session.preview.set_gain(gain);
+            }
+            save_settings(&self.settings);
+        }
+
+        egui::CollapsingHeader::new("Timing").show(ui, |ui| {
+            let mut lead = self.settings.voice_tx_lead_ms as i32;
+            let response = ui.add(egui::Slider::new(&mut lead, 0..=2000).text("Lead-in (ms)"));
+            let wheeled = widgets::scroll_value(ui, &response, &mut lead, 10, 0, 2000);
+            if response.changed() || wheeled {
+                self.settings.voice_tx_lead_ms = lead as u32;
+                save_settings(&self.settings);
+            }
+            let mut tail = self.settings.voice_tx_tail_ms as i32;
+            let response = ui.add(egui::Slider::new(&mut tail, 0..=2000).text("Tail (ms)"));
+            let wheeled = widgets::scroll_value(ui, &response, &mut tail, 10, 0, 2000);
+            if response.changed() || wheeled {
+                self.settings.voice_tx_tail_ms = tail as u32;
+                save_settings(&self.settings);
+            }
+        });
+
+        ui.add_space(4.0);
+        let entries = self.voice_tx.playlist.entries.clone();
+        if entries.is_empty() {
+            ui.label(
+                egui::RichText::new("No messages yet. Add WAV/FLAC files or record one.")
+                    .small()
+                    .color(theme::text_faint()),
+            );
+        }
+        let active_index = self.voice_tx.playback.as_ref().map(|p| p.index);
+        let progress = self
+            .voice_tx
+            .playback
+            .as_ref()
+            .map(|p| p.progress_fraction())
+            .unwrap_or(0.0);
+        let preview_index = self.voice_tx.preview.as_ref().map(|s| s.index);
+        let preview_progress = self
+            .voice_tx
+            .preview
+            .as_ref()
+            .map(|s| s.preview.progress_fraction())
+            .unwrap_or(0.0);
+        let preview_total_ms = self
+            .voice_tx
+            .preview
+            .as_ref()
+            .map(|s| s.preview.duration_ms())
+            .unwrap_or(0);
+        for (index, entry) in entries.iter().enumerate() {
+            let exists = entry.exists();
+            let is_active = active_index == Some(index);
+            let is_previewing = preview_index == Some(index);
+            ui.horizontal(|ui| {
+                // Local monitor play/stop: never keys the transmitter.
+                if is_previewing {
+                    if IconButton::new(Icon::Stop)
+                        .tooltip("Stop local preview")
+                        .tint(theme::rx_green())
+                        .show(ui)
+                        .clicked()
+                    {
+                        preview_stop = true;
+                    }
+                } else if IconButton::new(Icon::Play)
+                    .tooltip(if exists {
+                        "Listen locally (no transmit)"
+                    } else {
+                        "File not found"
+                    })
+                    .enabled(exists)
+                    .show(ui)
+                    .clicked()
+                {
+                    preview_play = Some(index);
+                }
+                // On-air transmit start/stop.
+                if is_active {
+                    if IconButton::new(Icon::Stop)
+                        .tooltip("Stop transmitting")
+                        .tint(theme::tx_red())
+                        .show(ui)
+                        .clicked()
+                    {
+                        stop = true;
+                    }
+                } else if IconButton::new(Icon::Broadcast)
+                    .tooltip(if !exists {
+                        "File not found"
+                    } else if active_index.is_some() {
+                        "Another message is transmitting"
+                    } else {
+                        "Transmit on air"
+                    })
+                    .enabled(exists && active_index.is_none())
+                    .show(ui)
+                    .clicked()
+                {
+                    start = Some(index);
+                }
+                ui.label(entry.display_name());
+                if let Some(ms) = self.voice_tx.durations.get(index).copied().flatten() {
+                    ui.label(egui::RichText::new(format_duration(ms)).small().weak());
+                }
+                if !exists {
+                    ui.label(
+                        egui::RichText::new("missing")
+                            .small()
+                            .color(theme::tx_red()),
+                    );
+                }
+                if !is_active
+                    && IconButton::new(Icon::Cross)
+                        .tooltip("Remove from playlist")
+                        .show(ui)
+                        .clicked()
+                {
+                    remove = Some(index);
+                }
+            });
+            if is_active {
+                if let Some(pb) = &self.voice_tx.playback {
+                    let total_ms = pb.duration_ms();
+                    let elapsed_ms = (progress as f64 * total_ms as f64) as u64;
+                    ui.add(
+                        egui::ProgressBar::new(progress)
+                            .desired_width(ui.available_width())
+                            .text(format!(
+                                "{} / {}",
+                                format_duration(elapsed_ms),
+                                format_duration(total_ms)
+                            )),
+                    );
+                }
+            } else if is_previewing {
+                let elapsed_ms = (preview_progress as f64 * preview_total_ms as f64) as u64;
+                ui.add(
+                    egui::ProgressBar::new(preview_progress)
+                        .desired_width(ui.available_width())
+                        .text(format!(
+                            "Preview {} / {}",
+                            format_duration(elapsed_ms),
+                            format_duration(preview_total_ms)
+                        )),
+                );
+            }
+        }
+
+        if preview_stop {
+            self.stop_preview("Stopped preview");
+        }
+        if let Some(index) = preview_play {
+            self.start_preview(index);
+        }
+        if stop {
+            self.cancel_voice_tx("Stopped");
+        }
+        if let Some(index) = start {
+            self.start_voice_tx(index);
+        }
+        if let Some(index) = remove {
+            if active_index != Some(index) {
+                self.voice_tx.pending_remove = Some(index);
+            }
+        }
+    }
+
+    /// Remove a playlist entry, optionally deleting its file from disk.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn remove_voice_tx_entry(&mut self, index: usize, delete_file: bool) {
+        let Some(entry) = self.voice_tx.playlist.entries.get(index).cloned() else {
+            return;
+        };
+        if delete_file {
+            let path = entry.path_buf();
+            if path.exists() {
+                if let Err(e) = std::fs::remove_file(&path) {
+                    self.voice_tx.status =
+                        format!("Could not delete {}: {e}", entry.display_name());
+                    return;
+                }
+            }
+        }
+        let preview_index = self.voice_tx.preview.as_ref().map(|s| s.index);
+        if preview_index == Some(index) {
+            self.stop_preview("");
+        } else if preview_index.is_some_and(|p| p > index) {
+            if let Some(session) = &mut self.voice_tx.preview {
+                session.index -= 1;
+            }
+        }
+        self.voice_tx.remove(index);
+        self.voice_tx.playlist.save();
+        self.voice_tx.status = if delete_file {
+            format!("Removed {} and deleted its file", entry.display_name())
+        } else {
+            format!("Removed {} (file kept)", entry.display_name())
+        };
+    }
+
+    /// Confirmation shown when removing an entry from the playlist: keep the
+    /// underlying file on disk or delete it too.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn ui_remove_dialog(&mut self, ctx: &egui::Context) {
+        let Some(index) = self.voice_tx.pending_remove else {
+            return;
+        };
+        let Some(entry) = self.voice_tx.playlist.entries.get(index).cloned() else {
+            self.voice_tx.pending_remove = None;
+            return;
+        };
+        let mut open = true;
+        let mut keep = false;
+        let mut delete = false;
+        let mut cancel = false;
+        egui::Window::new("Remove from playlist")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "Remove \"{}\" from the playlist?",
+                    entry.display_name()
+                ));
+                ui.label(
+                    egui::RichText::new("Do you want to keep the audio file on disk?")
+                        .small()
+                        .color(theme::text_faint()),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button("Keep file")
+                        .on_hover_text("Remove it from the playlist only; the file stays on disk")
+                        .clicked()
+                    {
+                        keep = true;
+                    }
+                    if ui
+                        .button("Delete file")
+                        .on_hover_text("Remove it from the playlist and delete the file from disk")
+                        .clicked()
+                    {
+                        delete = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if keep || delete {
+            self.voice_tx.pending_remove = None;
+            self.remove_voice_tx_entry(index, delete);
+        } else if cancel || !open {
+            self.voice_tx.pending_remove = None;
+        }
+    }
+
+    /// Modal "Record message" dialog.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn ui_record_dialog(&mut self, ctx: &egui::Context) {
+        if !self.voice_tx.show_record_dialog {
+            return;
+        }
+        let mut open = true;
+        let mut start_record = false;
+        let mut stop_save = false;
+        let mut discard = false;
+        egui::Window::new("Record message")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .open(&mut open)
+            .show(ctx, |ui| {
+                let recording = self.voice_tx.recorder.is_some();
+                ui.label(
+                    egui::RichText::new(
+                        "Records 16 kHz mono 16-bit WAV into the app voice folder.",
+                    )
+                    .small()
+                    .color(theme::text_faint()),
+                );
+                let devices = self.tx_input_devices.clone();
+                ui.add_enabled_ui(!recording, |ui| {
+                    if let Some(choice) = device_combo(
+                        ui,
+                        "record-device",
+                        "Input",
+                        &devices,
+                        &self.voice_tx.record_device,
+                    ) {
+                        self.voice_tx.record_device = choice;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("Name");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.voice_tx.record_name)
+                                .hint_text("e.g. cq-call")
+                                .desired_width(220.0),
+                        );
+                    });
+                });
+                if recording {
+                    if let Some(rec) = &self.voice_tx.recorder {
+                        let level = rec.level() as f32 / 32767.0;
+                        ui.add(
+                            egui::ProgressBar::new(level)
+                                .desired_width(280.0)
+                                .text("Input level"),
+                        );
+                        ui.label(format!(
+                            "Recording... {} ({} Hz, {} ch)",
+                            format_duration(rec.elapsed_ms()),
+                            rec.info().sample_rate,
+                            rec.info().channels
+                        ));
+                    }
+                }
+                if let Some(err) = self.voice_tx.record_error.clone() {
+                    ui.colored_label(theme::tx_red(), err);
+                }
+                ui.horizontal(|ui| {
+                    if recording {
+                        if IconButton::new(Icon::Check)
+                            .tooltip("Stop & save")
+                            .tint(theme::rx_green())
+                            .show(ui)
+                            .clicked()
+                        {
+                            stop_save = true;
+                        }
+                        if IconButton::new(Icon::Cross)
+                            .tooltip("Discard recording")
+                            .tint(theme::tx_red())
+                            .show(ui)
+                            .clicked()
+                        {
+                            discard = true;
+                        }
+                    } else if IconButton::new(Icon::Record)
+                        .tooltip("Start recording")
+                        .tint(theme::tx_red())
+                        .show(ui)
+                        .clicked()
+                    {
+                        start_record = true;
+                    }
+                });
+                if let Some(dir) = crate::voicetx::voice_dir() {
+                    ui.label(
+                        egui::RichText::new(format!("Saved to {}", dir.display()))
+                            .small()
+                            .weak(),
+                    );
+                }
+            });
+        if start_record {
+            self.start_recording();
+        }
+        if stop_save {
+            self.stop_recording(true);
+        }
+        if discard {
+            self.stop_recording(false);
+        }
+        if !open {
+            // Closing the window mid-recording discards the partial file.
+            if let Some(rec) = self.voice_tx.recorder.take() {
+                rec.cancel();
+            }
+            self.voice_tx.show_record_dialog = false;
+            self.voice_tx.record_error = None;
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_recording(&mut self) {
+        if self.voice_tx.recorder.is_some() {
+            return;
+        }
+        self.voice_tx.record_error = None;
+        let Some(path) = new_recording_path(&self.voice_tx.record_name) else {
+            self.voice_tx.record_error = Some("Cannot resolve the app config directory.".into());
+            return;
+        };
+        match Recorder::start(self.voice_tx.record_device.clone(), &path) {
+            Ok(rec) => self.voice_tx.recorder = Some(rec),
+            Err(e) => self.voice_tx.record_error = Some(format!("Cannot record: {e}")),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn stop_recording(&mut self, save: bool) {
+        let Some(rec) = self.voice_tx.recorder.take() else {
+            return;
+        };
+        if save {
+            match rec.stop() {
+                Ok(path) => {
+                    self.voice_tx.add_paths([path]);
+                    self.voice_tx.playlist.save();
+                    self.voice_tx.record_name.clear();
+                    self.voice_tx.record_error = None;
+                }
+                Err(e) => self.voice_tx.record_error = Some(format!("Recording failed: {e}")),
+            }
+        } else {
+            rec.cancel();
+        }
+    }
+
     /// One VFO read-out pane, sized to the available width.
     fn pane_vfo(&mut self, ui: &mut egui::Ui, sub: bool) {
         self.vfo_card(ui, sub);
@@ -3176,6 +3946,12 @@ impl ScuApp {
             Pane::Antenna => {
                 #[cfg(not(target_arch = "wasm32"))]
                 self.pane_antenna(ui);
+                #[cfg(target_arch = "wasm32")]
+                ui.label("Not available in the browser build.");
+            }
+            Pane::VoiceTx => {
+                #[cfg(not(target_arch = "wasm32"))]
+                self.pane_voice_tx(ui);
                 #[cfg(target_arch = "wasm32")]
                 ui.label("Not available in the browser build.");
             }
@@ -5099,6 +5875,8 @@ impl eframe::App for ScuApp {
         #[cfg(not(target_arch = "wasm32"))]
         self.reconcile_external_ptt();
         #[cfg(not(target_arch = "wasm32"))]
+        self.tick_voice_tx(ctx);
+        #[cfg(not(target_arch = "wasm32"))]
         self.update_vox(ctx);
         self.maybe_save_layout();
     }
@@ -5141,7 +5919,9 @@ impl eframe::App for ScuApp {
         self.render_popped(&ctx);
 
         #[cfg(not(target_arch = "wasm32"))]
-        let keyed = self.manual_ptt(&ctx) || (self.settings.vox_enabled && self.vox.keyed());
+        let keyed = self.manual_ptt(&ctx)
+            || self.voice_tx_keyed()
+            || (self.settings.vox_enabled && self.vox.keyed());
         #[cfg(target_arch = "wasm32")]
         let keyed = self.manual_ptt(&ctx);
         self.set_ptt(keyed);
@@ -5156,6 +5936,10 @@ impl eframe::App for ScuApp {
         }
         self.ui_settings(&ctx);
         self.ui_layout_prompt(&ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.ui_record_dialog(&ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.ui_remove_dialog(&ctx);
         self.ui_shortcuts_help(&ctx);
         ctx.request_repaint_after(Duration::from_millis(16));
     }

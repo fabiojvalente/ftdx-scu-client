@@ -19,7 +19,15 @@ pub mod input;
 #[path = "web/output.rs"]
 pub mod output;
 
+pub mod clip;
 pub mod vox;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub mod file_tx;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod preview;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod record;
 
 mod resample;
 

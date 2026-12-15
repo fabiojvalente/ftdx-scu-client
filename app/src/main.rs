@@ -11,6 +11,8 @@ mod meter;
 mod paths;
 mod shortcuts;
 mod theme;
+#[cfg(not(target_arch = "wasm32"))]
+mod voicetx;
 mod waterfall;
 mod widgets;
 

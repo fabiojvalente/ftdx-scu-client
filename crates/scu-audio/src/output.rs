@@ -248,14 +248,11 @@ fn find_output_device(host: &cpal::Host, name: &str) -> Result<cpal::Device, Out
 }
 
 fn choose_config(device: &cpal::Device) -> Result<cpal::SupportedStreamConfig, OutputError> {
-    // Prefer a config that runs at the source rate (16 kHz) to avoid resampling.
-    if let Ok(ranges) = device.supported_output_configs() {
-        for range in ranges {
-            if range.min_sample_rate().0 <= 16_000 && 16_000 <= range.max_sample_rate().0 {
-                return Ok(range.with_sample_rate(cpal::SampleRate(16_000)));
-            }
-        }
-    }
+    // Always open the device at its default (native) rate. Forcing a 16 kHz
+    // stream on a device whose hardware clock runs at 44.1/48 kHz leaves the OS
+    // to resample it, which on macOS produced periodic short dropouts (audible
+    // as crackle/splatter). The worker thread already resamples the 16 kHz
+    // source to whatever rate the device reports.
     device
         .default_output_config()
         .map_err(|e| OutputError::Config(e.to_string()))
@@ -343,10 +340,8 @@ fn worker_loop<P: Producer<Item = f32>>(
 
         // Clock-drift correction: nudge the resampling ratio so the ring fill
         // converges on `TARGET_BUFFER_MS` instead of slowly accumulating.
-        let error_ms =
-            (producer.occupied_len() as f64 - target_samples) / samples_per_sec * 1000.0;
-        let correction =
-            (error_ms / DRIFT_FULL_SCALE_MS).clamp(-1.0, 1.0) * MAX_DRIFT_PPM * 1e-6;
+        let error_ms = (producer.occupied_len() as f64 - target_samples) / samples_per_sec * 1000.0;
+        let correction = (error_ms / DRIFT_FULL_SCALE_MS).clamp(-1.0, 1.0) * MAX_DRIFT_PPM * 1e-6;
         let step = nominal_step * (1.0 + correction);
         for resampler in &mut resamplers {
             resampler.set_step(step);

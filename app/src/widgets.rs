@@ -4,6 +4,8 @@
 //! wheel support on top: hover a control and scroll to nudge its value or cycle
 //! its selection.
 
+#[cfg(not(target_arch = "wasm32"))]
+use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Sense, Shape, Stroke};
 use eframe::egui::{Event, MouseWheelUnit, Response, Ui};
 
 /// Trackpad travel (in points) that counts as one step for a dropdown.
@@ -122,6 +124,164 @@ pub fn scroll_index(ui: &Ui, response: &Response, current: usize, len: usize) ->
     let next = (current as i64 - steps as i64).rem_euclid(len as i64) as usize;
     ui.ctx().request_repaint();
     (next != current).then_some(next)
+}
+
+// ---- Vector icon buttons -------------------------------------------------
+
+/// Compact icon set drawn with the painter so it needs no icon font.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Icon {
+    Play,
+    Stop,
+    Cross,
+    Record,
+    Add,
+    Check,
+    /// Transmit: a dot with radiating arcs.
+    Broadcast,
+}
+
+/// A small square icon button with a hover tooltip.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct IconButton {
+    icon: Icon,
+    tooltip: String,
+    enabled: bool,
+    tint: Option<Color32>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl IconButton {
+    pub fn new(icon: Icon) -> Self {
+        Self {
+            icon,
+            tooltip: String::new(),
+            enabled: true,
+            tint: None,
+        }
+    }
+
+    pub fn tooltip(mut self, tooltip: impl Into<String>) -> Self {
+        self.tooltip = tooltip.into();
+        self
+    }
+
+    pub fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
+    pub fn tint(mut self, color: Color32) -> Self {
+        self.tint = Some(color);
+        self
+    }
+
+    pub fn show(self, ui: &mut Ui) -> Response {
+        let size = egui::vec2(24.0, 24.0);
+        let sense = if self.enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        let (rect, response) = ui.allocate_exact_size(size, sense);
+
+        let has_bg = self.enabled
+            && (response.hovered() || response.is_pointer_button_down_on() || self.tint.is_some());
+        let fg = if !self.enabled {
+            ui.visuals()
+                .widgets
+                .noninteractive
+                .fg_stroke
+                .color
+                .gamma_multiply(0.4)
+        } else if let Some(tint) = self.tint {
+            tint
+        } else {
+            ui.style().interact(&response).fg_stroke.color
+        };
+        let painter = ui.painter();
+        if has_bg {
+            let visuals = ui.style().interact(&response);
+            let fill = if response.is_pointer_button_down_on() {
+                visuals.bg_fill
+            } else if self.tint.is_some() && !response.hovered() {
+                Color32::TRANSPARENT
+            } else {
+                visuals.weak_bg_fill
+            };
+            if fill != Color32::TRANSPARENT {
+                painter.rect_filled(rect, CornerRadius::same(4), fill);
+            }
+        }
+
+        let c = rect.center();
+        let stroke = Stroke::new(1.7, fg);
+        match self.icon {
+            Icon::Play => {
+                let pts = vec![
+                    c + egui::vec2(-3.5, -5.0),
+                    c + egui::vec2(-3.5, 5.0),
+                    c + egui::vec2(5.0, 0.0),
+                ];
+                painter.add(Shape::convex_polygon(pts, fg, Stroke::NONE));
+            }
+            Icon::Stop => {
+                let square = Rect::from_center_size(c, egui::vec2(8.5, 8.5));
+                painter.rect_filled(square, CornerRadius::same(1), fg);
+            }
+            Icon::Cross => {
+                painter.line_segment(
+                    [c + egui::vec2(-4.2, -4.2), c + egui::vec2(4.2, 4.2)],
+                    stroke,
+                );
+                painter.line_segment(
+                    [c + egui::vec2(4.2, -4.2), c + egui::vec2(-4.2, 4.2)],
+                    stroke,
+                );
+            }
+            Icon::Record => {
+                painter.circle_filled(c, 4.5, fg);
+            }
+            Icon::Add => {
+                painter.line_segment(
+                    [c + egui::vec2(-5.0, 0.0), c + egui::vec2(5.0, 0.0)],
+                    stroke,
+                );
+                painter.line_segment(
+                    [c + egui::vec2(0.0, -5.0), c + egui::vec2(0.0, 5.0)],
+                    stroke,
+                );
+            }
+            Icon::Check => {
+                let pts = vec![
+                    c + egui::vec2(-5.0, 0.5),
+                    c + egui::vec2(-1.5, 4.0),
+                    c + egui::vec2(5.0, -4.0),
+                ];
+                painter.add(Shape::line(pts, stroke));
+            }
+            Icon::Broadcast => {
+                let base: Pos2 = c + egui::vec2(0.0, 4.5);
+                painter.circle_filled(base, 1.9, fg);
+                for radius in [4.5f32, 8.0] {
+                    let mut pts = Vec::with_capacity(11);
+                    for step in 0..=10 {
+                        let t = step as f32 / 10.0;
+                        let angle = (-135.0 + 90.0 * t).to_radians();
+                        pts.push(base + egui::vec2(angle.cos() * radius, angle.sin() * radius));
+                    }
+                    painter.add(Shape::line(pts, Stroke::new(1.5, fg)));
+                }
+            }
+        }
+
+        if self.tooltip.is_empty() {
+            response
+        } else {
+            response.on_hover_text(self.tooltip)
+        }
+    }
 }
 
 #[cfg(test)]

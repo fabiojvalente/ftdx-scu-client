@@ -204,7 +204,7 @@ impl Drop for MicInput {
     }
 }
 
-fn find_input_device(host: &cpal::Host, name: &str) -> Result<cpal::Device, InputError> {
+pub(crate) fn find_input_device(host: &cpal::Host, name: &str) -> Result<cpal::Device, InputError> {
     let devices = host
         .input_devices()
         .map_err(|e| InputError::Config(e.to_string()))?;
@@ -216,7 +216,7 @@ fn find_input_device(host: &cpal::Host, name: &str) -> Result<cpal::Device, Inpu
     Err(InputError::DeviceNotFound(name.to_string()))
 }
 
-fn build_input_stream<T, P>(
+pub(crate) fn build_input_stream<T, P>(
     device: &cpal::Device,
     config: &StreamConfig,
     mut producer: P,
