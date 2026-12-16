@@ -30,6 +30,10 @@ Operation Reference manuals).
 - **External-software bridge** — a built-in rigctld-protocol server (no Hamlib
   binary needed) lets WSJT-X / fldigi / N1MM / Log4OM drive the radio, plus
   loopback audio routing (BlackHole, Loopback, Common-Radio).
+- **Native Wavelog bridge** — push live frequency, mode, split and power to a
+  Wavelog instance (v1 keys and v2 `wl2_…` tokens), with an optional loopback
+  HTTP callback so clicking a spot in Wavelog clicks-to-tunes the radio. No
+  Wavelog Gate needed.
 - **Headless probe** (`scu-probe`), a headless rigctld server (`scu-rigctld`)
   and a reusable protocol core for building external bridges.
 
@@ -80,6 +84,7 @@ ftdx10-scu-client/
 │   ├── scu-audio/      # inner-header decode, ring buffer, resample, cpal/WebAudio
 │   ├── scu-client/     # executor-agnostic session state machine + channel tasks
 │   ├── scu-rigctld/    # native rigctld-protocol TCP server (Hamlib clients)
+│   ├── scu-wavelog/    # native Wavelog API client + loopback QSY callback server
 │   └── scu-bridge/     # WebSocket ⇄ UDP relay for the browser build
 └── app/                # egui/eframe GUI (dockable flex panels, native + wasm)
 ```
@@ -172,6 +177,27 @@ The app can present the radio to third-party software. In the side rail:
   external program's soundcard in/out is bridged to the radio.
 - **VOX** — key the transmitter from the audio level as an alternative to CAT
   PTT.
+
+### Wavelog integration
+
+The native app can bridge the radio to [Wavelog](https://wavelog.org)
+directly, replacing Wavelog Gate for radio status and click-to-tune:
+
+1. In **Settings → Wavelog**, enter the full Wavelog URL including
+   `/index.php`, an API key (legacy v1 key or a v2 `wl2_…` token with the
+   `radio:write` scope), and a radio name. A new name creates a new row in
+   Wavelog's **Hardware Interfaces**.
+2. Leave **Accept QSY callbacks** enabled to let the Wavelog browser page tune
+   the radio. The callback listener is plain HTTP on `127.0.0.1:54321` by
+   default (loopback only). For v1 keys the app sets the radio's `cat_url`
+   automatically; for v2 tokens set the CAT URL in **Wavelog → Hardware
+   Interfaces → Edit** to `http://127.0.0.1:54321` (or your chosen port).
+3. Click **Test connection**, then **Apply changes**.
+
+The app posts radio updates only when frequency, mode, split or power changes
+(plus a 30-minute heartbeat) and retries transient failures with backoff.
+Wavelog Gate's WSJT-X/FLDigi UDP QSO upload and rotator features are not part
+of this bridge; WSJT-X can log to Wavelog directly.
 
 For a headless server (no GUI), use the `scu-rigctld` binary:
 

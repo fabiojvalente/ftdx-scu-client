@@ -26,6 +26,8 @@ use scu_cat::{
 };
 use scu_client::{ConnectConfig, Event, ScuClient, ScuHandle};
 use scu_scope::Colormap;
+#[cfg(not(target_arch = "wasm32"))]
+use scu_wavelog::{default_qsy_mode, mode_from_wavelog, QsyRequest, WavelogRadioSnapshot};
 use serde::{Deserialize, Serialize};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -185,6 +187,27 @@ pub struct AppSettings {
     /// How often to read the switch state, in seconds.
     #[serde(default = "default_antenna_poll_secs")]
     pub antenna_poll_secs: u32,
+    /// Publish radio status to Wavelog and optionally accept its QSY callbacks.
+    #[serde(default)]
+    pub wavelog_enabled: bool,
+    /// Full Wavelog URL including `/index.php`.
+    #[serde(default)]
+    pub wavelog_url: String,
+    /// Wavelog v1 API key or v2 `wl2_…` token.
+    #[serde(default)]
+    pub wavelog_key: String,
+    /// Radio row name in Wavelog's Hardware Interfaces.
+    #[serde(default = "default_wavelog_radio_name")]
+    pub wavelog_radio_name: String,
+    /// Accept Wavelog's loopback HTTP click-to-tune callbacks.
+    #[serde(default = "default_true")]
+    pub wavelog_qsy_enabled: bool,
+    /// Loopback port for Wavelog's QSY callback.
+    #[serde(default = "default_wavelog_qsy_port")]
+    pub wavelog_qsy_port: u16,
+    /// Also change the radio mode on a Wavelog QSY request.
+    #[serde(default = "default_true")]
+    pub wavelog_set_mode_on_qsy: bool,
     /// System-wide PTT/MOX shortcut, in canonical `global-hotkey` form
     /// (`"alt+KeyP"`, `"F13"`, ...). `None` disables it.
     #[serde(default)]
@@ -247,6 +270,13 @@ impl Default for AppSettings {
             antenna_password: String::new(),
             antenna_ports: default_antenna_ports(),
             antenna_poll_secs: default_antenna_poll_secs(),
+            wavelog_enabled: false,
+            wavelog_url: String::new(),
+            wavelog_key: String::new(),
+            wavelog_radio_name: default_wavelog_radio_name(),
+            wavelog_qsy_enabled: true,
+            wavelog_qsy_port: default_wavelog_qsy_port(),
+            wavelog_set_mode_on_qsy: true,
             ptt_hotkey: None,
             auto_connect: false,
             voice_tx_gain: default_mic_capture_gain(),
@@ -278,6 +308,14 @@ fn default_vox_hang() -> u32 {
 
 fn default_rigctld_port() -> u16 {
     4532
+}
+
+fn default_wavelog_radio_name() -> String {
+    "SCU-LAN10".into()
+}
+
+fn default_wavelog_qsy_port() -> u16 {
+    54321
 }
 
 fn default_volume() -> f32 {
@@ -419,6 +457,7 @@ enum SettingsTab {
     Connection,
     Meters,
     Antenna,
+    Wavelog,
     Keys,
     Panes,
     Logging,
@@ -426,11 +465,12 @@ enum SettingsTab {
 }
 
 impl SettingsTab {
-    const ALL: [SettingsTab; 8] = [
+    const ALL: [SettingsTab; 9] = [
         SettingsTab::Appearance,
         SettingsTab::Connection,
         SettingsTab::Meters,
         SettingsTab::Antenna,
+        SettingsTab::Wavelog,
         SettingsTab::Keys,
         SettingsTab::Panes,
         SettingsTab::Logging,
@@ -443,6 +483,7 @@ impl SettingsTab {
             SettingsTab::Connection => "Connection",
             SettingsTab::Meters => "Meters",
             SettingsTab::Antenna => "Antenna",
+            SettingsTab::Wavelog => "Wavelog",
             SettingsTab::Keys => "Keys",
             SettingsTab::Panes => "Panes",
             SettingsTab::Logging => "Logging",
@@ -639,6 +680,18 @@ pub struct ScuApp {
 
     #[cfg(not(target_arch = "wasm32"))]
     cat_server: CatServerState,
+    /// Native Wavelog bridge workers and status.
+    #[cfg(not(target_arch = "wasm32"))]
+    wavelog: crate::wavelog_link::WavelogController,
+    /// Reveal the Wavelog API key in Settings (never persisted).
+    #[cfg(not(target_arch = "wasm32"))]
+    wavelog_show_key: bool,
+    /// Wavelog settings were edited but not applied yet.
+    #[cfg(not(target_arch = "wasm32"))]
+    wavelog_apply_pending: bool,
+    /// One-shot startup initialisation of the Wavelog bridge.
+    #[cfg(not(target_arch = "wasm32"))]
+    wavelog_initialized: bool,
     /// Last observed external-PTT state, to detect rigctld key-ups.
     #[cfg(not(target_arch = "wasm32"))]
     external_ptt_seen: bool,
@@ -798,6 +851,14 @@ impl ScuApp {
             vox_last: Instant::now(),
             #[cfg(not(target_arch = "wasm32"))]
             cat_server: CatServerState::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            wavelog: crate::wavelog_link::WavelogController::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            wavelog_show_key: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            wavelog_apply_pending: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            wavelog_initialized: false,
             #[cfg(not(target_arch = "wasm32"))]
             external_ptt_seen: false,
             #[cfg(not(target_arch = "wasm32"))]
@@ -2848,6 +2909,13 @@ impl ScuApp {
                     ui.separator();
 
                     ui.label(egui::RichText::new(&self.status).color(self.status_color()));
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if self.settings.wavelog_enabled {
+                        let (color, text, tip) = self.wavelog_badge();
+                        ui.separator();
+                        ui.label(egui::RichText::new(text).small().color(color))
+                            .on_hover_text(tip);
+                    }
                     if let Some(note) = self.active_notice() {
                         ui.separator();
                         ui.label(egui::RichText::new(note).small().color(theme::warn_amber()));
@@ -5287,6 +5355,7 @@ impl ScuApp {
                         SettingsTab::Connection => self.settings_connection(ui),
                         SettingsTab::Meters => self.settings_meters(ui),
                         SettingsTab::Antenna => self.settings_antenna(ui),
+                        SettingsTab::Wavelog => self.settings_wavelog(ui),
                         SettingsTab::Keys => self.settings_keys(ui),
                         SettingsTab::Panes => self.settings_panes(ui),
                         SettingsTab::Logging => self.settings_logging(ui),
@@ -5511,6 +5580,407 @@ impl ScuApp {
                 .small()
                 .color(theme::text_faint()),
         );
+    }
+
+    /// Wavelog tab: native radio bridge settings, Test, Apply and status.
+    fn settings_wavelog(&mut self, ui: &mut egui::Ui) {
+        theme::section(ui, "Wavelog radio bridge");
+        ui.label(
+            egui::RichText::new(
+                "Publish live frequency, mode, split and power to Wavelog. The optional \
+                 callback lets a spot click in the Wavelog browser page tune this radio.",
+            )
+            .small()
+            .color(theme::text_faint()),
+        );
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            ui.label(
+                egui::RichText::new("Wavelog integration is not available in the browser build.")
+                    .color(theme::text_dim()),
+            );
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let ctx = ui.ctx().clone();
+            let mut dirty = false;
+            let mut enabled = self.settings.wavelog_enabled;
+            if ui
+                .checkbox(&mut enabled, "Enable Wavelog integration")
+                .changed()
+            {
+                self.settings.wavelog_enabled = enabled;
+                dirty = true;
+            }
+
+            ui.add_enabled_ui(enabled, |ui| {
+                egui::Grid::new("wavelog-connection")
+                    .num_columns(2)
+                    .spacing([10.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("URL");
+                        dirty |= ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.settings.wavelog_url)
+                                    .desired_width(220.0)
+                                    .hint_text("https://log.example.com/index.php"),
+                            )
+                            .changed();
+                        ui.end_row();
+
+                        ui.label("API key");
+                        ui.horizontal(|ui| {
+                            dirty |= ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.settings.wavelog_key)
+                                        .password(!self.wavelog_show_key)
+                                        .desired_width(180.0)
+                                        .hint_text("v1 key or wl2_… token"),
+                                )
+                                .changed();
+                            let label = if self.wavelog_show_key {
+                                "Hide"
+                            } else {
+                                "Show"
+                            };
+                            if ui.small_button(label).clicked() {
+                                self.wavelog_show_key = !self.wavelog_show_key;
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label("Radio name");
+                        dirty |= ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.settings.wavelog_radio_name)
+                                    .desired_width(220.0)
+                                    .hint_text("SCU-LAN10"),
+                            )
+                            .changed();
+                        ui.end_row();
+                    });
+                ui.label(
+                    egui::RichText::new(
+                        "Include /index.php in the URL. v2 tokens (wl2_…) need the \
+                         radio:write scope. A new radio name creates a new row in Wavelog's \
+                         Hardware Interfaces.",
+                    )
+                    .small()
+                    .color(theme::text_faint()),
+                );
+
+                theme::section(ui, "Click-to-tune callback");
+                dirty |= ui
+                    .checkbox(
+                        &mut self.settings.wavelog_qsy_enabled,
+                        "Accept QSY callbacks (HTTP, loopback only)",
+                    )
+                    .changed();
+                ui.add_enabled_ui(self.settings.wavelog_qsy_enabled, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Port");
+                        dirty |= ui
+                            .add(
+                                egui::DragValue::new(&mut self.settings.wavelog_qsy_port)
+                                    .range(1..=65535)
+                                    .speed(1.0),
+                            )
+                            .changed();
+                    });
+                    dirty |= ui
+                        .checkbox(
+                            &mut self.settings.wavelog_set_mode_on_qsy,
+                            "Set mode on QSY",
+                        )
+                        .changed();
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "In Wavelog → Hardware Interfaces → Edit, set the radio's CAT URL \
+                             to http://127.0.0.1:{} (v1 keys get this set automatically).",
+                            self.settings.wavelog_qsy_port
+                        ))
+                        .small()
+                        .color(theme::text_faint()),
+                    );
+                });
+            });
+
+            if dirty {
+                self.wavelog_apply_pending = true;
+                save_settings(&self.settings);
+            }
+
+            ui.horizontal(|ui| {
+                let apply_label = if self.wavelog_apply_pending {
+                    "Apply changes"
+                } else {
+                    "Apply"
+                };
+                if ui.button(apply_label).clicked() {
+                    self.apply_wavelog_settings(&ctx);
+                }
+                let test_label = if self.wavelog.testing {
+                    "Testing…"
+                } else {
+                    "Test connection"
+                };
+                if ui
+                    .add_enabled(!self.wavelog.testing, egui::Button::new(test_label))
+                    .clicked()
+                {
+                    let config = self.wavelog_config_from_settings();
+                    self.wavelog.test(config, ctx.clone());
+                }
+            });
+            if self.wavelog_apply_pending {
+                ui.label(
+                    egui::RichText::new("Changes are saved but not active until you click Apply.")
+                        .small()
+                        .color(theme::warn_amber()),
+                );
+            }
+
+            theme::section(ui, "Status");
+            if let Some(result) = &self.wavelog.test_result {
+                match result {
+                    Ok(text) => {
+                        ui.label(egui::RichText::new(text).small().color(theme::rx_green()))
+                    }
+                    Err(error) => {
+                        ui.label(egui::RichText::new(error).small().color(theme::tx_red()))
+                    }
+                };
+            }
+            if let Some(config) = self.wavelog.active() {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Pushing radio \"{}\" to {}",
+                        config.radio_name, config.url
+                    ))
+                    .small()
+                    .color(theme::rx_green()),
+                );
+                if config.qsy_enabled {
+                    if self.wavelog.listener_running() {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "QSY callback listening on http://127.0.0.1:{}",
+                                self.wavelog.listener_port()
+                            ))
+                            .small()
+                            .color(theme::rx_green()),
+                        );
+                    } else if let Some(error) = &self.wavelog.listener_error {
+                        ui.label(
+                            egui::RichText::new(format!("QSY callback error: {error}"))
+                                .small()
+                                .color(theme::tx_red()),
+                        );
+                    }
+                } else {
+                    ui.label(
+                        egui::RichText::new("QSY callback disabled")
+                            .small()
+                            .color(theme::text_dim()),
+                    );
+                }
+                if let Some(at) = self.wavelog.last_push {
+                    let secs = at.elapsed().as_secs();
+                    let when = if secs < 2 {
+                        "just now".to_string()
+                    } else if secs < 60 {
+                        format!("{secs}s ago")
+                    } else {
+                        format!("{}m ago", secs / 60)
+                    };
+                    ui.label(
+                        egui::RichText::new(format!("Last status update: {when}"))
+                            .small()
+                            .color(theme::text_dim()),
+                    );
+                } else if self.wavelog.last_error.is_none() {
+                    ui.label(
+                        egui::RichText::new("Waiting for radio state…")
+                            .small()
+                            .color(theme::text_dim()),
+                    );
+                }
+            } else if enabled {
+                ui.label(
+                    egui::RichText::new("Not running")
+                        .small()
+                        .color(theme::text_dim()),
+                );
+            } else {
+                ui.label(
+                    egui::RichText::new("Disabled")
+                        .small()
+                        .color(theme::text_dim()),
+                );
+            }
+            if let Some(error) = &self.wavelog.last_error {
+                ui.label(egui::RichText::new(error).small().color(theme::tx_red()));
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn wavelog_config_from_settings(&self) -> crate::wavelog_link::WavelogLinkConfig {
+        crate::wavelog_link::WavelogLinkConfig {
+            url: self.settings.wavelog_url.clone(),
+            key: self.settings.wavelog_key.clone(),
+            radio_name: self.settings.wavelog_radio_name.clone(),
+            qsy_enabled: self.settings.wavelog_qsy_enabled,
+            qsy_port: self.settings.wavelog_qsy_port,
+            set_mode_on_qsy: self.settings.wavelog_set_mode_on_qsy,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn apply_wavelog_settings(&mut self, ctx: &egui::Context) {
+        save_settings(&self.settings);
+        self.wavelog_apply_pending = false;
+        let config = self
+            .settings
+            .wavelog_enabled
+            .then(|| self.wavelog_config_from_settings());
+        self.wavelog.apply(config, self.handle.is_some(), ctx);
+    }
+
+    /// Drain Wavelog events, apply QSY requests and publish the current radio
+    /// snapshot. Runs every frame after the CAT state has been updated.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn poll_wavelog(&mut self, ctx: &egui::Context) {
+        if !self.wavelog_initialized {
+            self.wavelog_initialized = true;
+            if self.settings.wavelog_enabled {
+                let config = self.wavelog_config_from_settings();
+                self.wavelog.apply(Some(config), self.handle.is_some(), ctx);
+            }
+        }
+        for request in self.wavelog.drain() {
+            if self.handle.is_some() {
+                self.apply_wavelog_qsy(request);
+            }
+        }
+        let connected = self.handle.is_some();
+        self.wavelog.set_connected(connected);
+        let snapshot = self.wavelog_snapshot();
+        self.wavelog.publish_snapshot(snapshot);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn wavelog_snapshot(&self) -> Option<WavelogRadioSnapshot> {
+        self.handle.as_ref()?;
+        let rx_sub = self.rx_sub;
+        let rx_frequency_hz = if rx_sub {
+            self.frequency_b
+        } else {
+            self.frequency
+        };
+        let rx_mode = self.mode[rx_sub as usize]?;
+        if rx_frequency_hz == 0 || rx_frequency_hz > 999_999_990 {
+            return None;
+        }
+        if self.split {
+            let tx_sub = !rx_sub;
+            let tx_frequency_hz = if tx_sub {
+                self.frequency_b
+            } else {
+                self.frequency
+            };
+            let tx_mode = self.mode[tx_sub as usize]?;
+            if tx_frequency_hz == 0 || tx_frequency_hz > 999_999_990 {
+                return None;
+            }
+            Some(WavelogRadioSnapshot {
+                tx_frequency_hz,
+                tx_mode,
+                rx_frequency_hz: Some(rx_frequency_hz),
+                rx_mode: Some(rx_mode),
+                power_w: self.tx_power,
+            })
+        } else {
+            Some(WavelogRadioSnapshot {
+                tx_frequency_hz: rx_frequency_hz,
+                tx_mode: rx_mode,
+                rx_frequency_hz: None,
+                rx_mode: None,
+                power_w: self.tx_power,
+            })
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn apply_wavelog_qsy(&mut self, request: QsyRequest) {
+        if self.handle.is_none() {
+            return;
+        }
+        let hz = request.frequency_hz;
+        self.send_frequency(self.rx_sub, hz);
+        if self.settings.wavelog_set_mode_on_qsy {
+            let raw_mode = request
+                .mode
+                .as_deref()
+                .map(str::trim)
+                .filter(|mode| !mode.is_empty());
+            let mode = raw_mode
+                .and_then(|name| mode_from_wavelog(name, hz))
+                .unwrap_or_else(|| default_qsy_mode(hz));
+            self.set_mode_for(self.rx_sub, mode);
+        }
+        tracing::info!(frequency_hz = hz, mode = ?request.mode, "Wavelog QSY");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn wavelog_badge(&self) -> (egui::Color32, &'static str, String) {
+        if let Some(error) = self
+            .wavelog
+            .last_error
+            .as_ref()
+            .or(self.wavelog.listener_error.as_ref())
+        {
+            return (theme::tx_red(), "Wavelog !", error.clone());
+        }
+        if let Some(config) = self.wavelog.active() {
+            if let Some(at) = self.wavelog.last_push {
+                let secs = at.elapsed().as_secs();
+                let when = if secs < 2 {
+                    "just now".to_string()
+                } else if secs < 60 {
+                    format!("{secs}s ago")
+                } else {
+                    format!("{}m ago", secs / 60)
+                };
+                let qsy = if config.qsy_enabled && self.wavelog.listener_running() {
+                    format!(" · QSY :{}", self.wavelog.listener_port())
+                } else {
+                    String::new()
+                };
+                (
+                    theme::rx_green(),
+                    "Wavelog",
+                    format!("Last radio status update: {when}{qsy}"),
+                )
+            } else {
+                (
+                    theme::warn_amber(),
+                    "Wavelog …",
+                    "Waiting for radio state to publish".to_string(),
+                )
+            }
+        } else {
+            (
+                theme::tx_red(),
+                "Wavelog !",
+                self.wavelog
+                    .last_error
+                    .clone()
+                    .unwrap_or_else(|| "Wavelog integration is not running".to_string()),
+            )
+        }
     }
 
     /// Keys tab: the system-wide PTT/MOX shortcut.
@@ -5873,6 +6343,8 @@ impl eframe::App for ScuApp {
             .set_split_control(self.settings.cat_server_split_control);
         self.poll();
         #[cfg(not(target_arch = "wasm32"))]
+        self.poll_wavelog(ctx);
+        #[cfg(not(target_arch = "wasm32"))]
         self.reconcile_external_ptt();
         #[cfg(not(target_arch = "wasm32"))]
         self.tick_voice_tx(ctx);
@@ -5949,6 +6421,7 @@ impl eframe::App for ScuApp {
     #[cfg(not(target_arch = "wasm32"))]
     fn on_exit(&mut self) {
         self.stop_tx();
+        self.wavelog.stop();
     }
 }
 

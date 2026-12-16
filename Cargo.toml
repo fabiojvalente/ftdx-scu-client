@@ -8,6 +8,7 @@ members = [
     "crates/scu-client",
     "crates/scu-bridge",
     "crates/scu-rigctld",
+    "crates/scu-wavelog",
     "app",
 ]
 
@@ -24,6 +25,7 @@ scu-scope = { path = "crates/scu-scope" }
 scu-audio = { path = "crates/scu-audio" }
 scu-client = { path = "crates/scu-client" }
 scu-rigctld = { path = "crates/scu-rigctld" }
+scu-wavelog = { path = "crates/scu-wavelog" }
 
 thiserror = "1"
 anyhow = "1"

@@ -1,0 +1,14 @@
+[package]
+name = "scu-wavelog"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Wavelog radio-bridge client and QSY callback listener for the SCU-LAN10 client"
+
+[dependencies]
+scu-cat.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+ureq = "2"

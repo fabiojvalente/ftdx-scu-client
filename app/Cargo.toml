@@ -27,6 +27,7 @@ eframe = "0.36.2"
 tracing-subscriber.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "time", "net"] }
 scu-rigctld.workspace = true
+scu-wavelog.workspace = true
 global-hotkey = "0.8"
 rfd = "0.15"
 

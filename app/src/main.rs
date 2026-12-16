@@ -14,6 +14,8 @@ mod theme;
 #[cfg(not(target_arch = "wasm32"))]
 mod voicetx;
 mod waterfall;
+#[cfg(not(target_arch = "wasm32"))]
+mod wavelog_link;
 mod widgets;
 
 #[cfg(not(target_arch = "wasm32"))]

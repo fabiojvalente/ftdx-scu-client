@@ -29,6 +29,7 @@ crates/
   scu-audio/               # inner-header decode, ring buffer, resample, cpal/WebAudio
   scu-client/              # executor-agnostic session state machine + channel tasks
   scu-rigctld/             # native rigctld-protocol TCP server (Hamlib clients)
+  scu-wavelog/             # native Wavelog API client + loopback QSY callback server
   scu-bridge/              # WebSocket ⇄ UDP relay for the browser build
 ```
 
