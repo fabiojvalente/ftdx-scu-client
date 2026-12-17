@@ -3428,6 +3428,7 @@ dependencies = [
  "egui_tiles",
  "global-hotkey",
  "js-sys",
+ "png",
  "rfd",
  "scu-audio",
  "scu-cat",

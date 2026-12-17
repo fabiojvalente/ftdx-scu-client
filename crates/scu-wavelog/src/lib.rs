@@ -9,11 +9,14 @@
 //! * [`mode`] translates between Yaesu modes and the mode tokens Wavelog uses.
 //! * [`snapshot`] is the pure radio-state model shared by the app and the API
 //!   payload builders.
+//! * [`spot`] polls Wavelog's DX cluster cache (DXClusterAPI) for panadapter
+//!   spot overlays.
 
 pub mod api;
 pub mod mode;
 pub mod qsy;
 pub mod snapshot;
+pub mod spot;
 
 pub use api::{WavelogClient, WavelogConfig, WavelogError};
 pub use mode::{default_qsy_mode, mode_from_wavelog, mode_to_wavelog};
@@ -22,3 +25,4 @@ pub use qsy::{
     DEFAULT_QSY_PORT,
 };
 pub use snapshot::{WavelogRadioSnapshot, HEARTBEAT_INTERVAL};
+pub use spot::{parse_spots, unix_now, DxCacheClient, DxCacheError, DxSpot};
