@@ -185,6 +185,23 @@ pub fn matches_band(spot: &DxSpot, band: Option<&str>) -> bool {
     }
 }
 
+/// Radio mode to apply when tuning to `spot`, derived from the cluster's
+/// reported mode/submode. Returns `None` when the spot carries no usable mode.
+pub(super) fn spot_radio_mode(spot: &DxSpot) -> Option<scu_cat::Mode> {
+    let hz = spot.frequency_hz;
+    let submode = spot.submode.trim();
+    if !submode.is_empty() {
+        if let Some(mode) = scu_wavelog::mode_from_wavelog(submode, hz) {
+            return Some(mode);
+        }
+    }
+    let mode = spot.mode.trim();
+    if !mode.is_empty() {
+        return scu_wavelog::mode_from_wavelog(mode, hz);
+    }
+    None
+}
+
 pub fn matches_age(spot: &DxSpot, max_age_minutes: u32, now_unix: u64) -> bool {
     let max_age_secs = u64::from(max_age_minutes) * 60;
     if max_age_secs == 0 {
@@ -363,7 +380,9 @@ fn sort_header(
     }
 }
 
-pub(super) fn ui(app: &mut ScuApp, ui: &mut egui::Ui) {
+pub(super) fn ui(app: &mut ScuApp, ui: &mut egui::Ui, scale: f32) {
+    let scale = scale.clamp(0.5, 2.5);
+    let s = |value: f32| value * scale;
     let now_unix = scu_wavelog::unix_now();
     let max_age = app.settings.dx_max_age_minutes;
     let mut region = app.dx_region_filter;
@@ -371,7 +390,7 @@ pub(super) fn ui(app: &mut ScuApp, ui: &mut egui::Ui) {
     let mut band = app.dx_band_filter.clone();
     let sort = app.dx_sort;
     let mut sort_clicked: Option<DxSortColumn> = None;
-    let mut tune_request: Option<(u64, String)> = None;
+    let mut tune_request: Option<(u64, String, Option<scu_cat::Mode>)> = None;
 
     {
         let spots = app.dx_cluster.spots();
@@ -533,7 +552,7 @@ pub(super) fn ui(app: &mut ScuApp, ui: &mut egui::Ui) {
             );
         });
 
-        let table_height = (ui.available_height() - 4.0).max(80.0);
+        let table_height = (ui.available_height() - s(4.0)).max(s(80.0));
         let table = TableBuilder::new(ui)
             .id_salt("dx-cluster-table")
             .striped(true)
@@ -541,21 +560,21 @@ pub(super) fn ui(app: &mut ScuApp, ui: &mut egui::Ui) {
             .sense(egui::Sense::click())
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
             .max_scroll_height(table_height)
-            .column(Column::initial(36.0).at_least(28.0).clip(true))
-            .column(Column::initial(42.0).at_least(36.0).clip(true))
-            .column(Column::initial(60.0).at_least(50.0).clip(true))
-            .column(Column::initial(48.0).at_least(40.0).clip(true))
-            .column(Column::initial(82.0).at_least(70.0).clip(true))
-            .column(Column::initial(36.0).at_least(30.0).clip(true))
-            .column(Column::exact(24.0))
-            .column(Column::initial(112.0).at_least(80.0).clip(true))
-            .column(Column::initial(78.0).at_least(64.0).clip(true))
-            .column(Column::initial(42.0).at_least(34.0).clip(true))
-            .column(Column::initial(96.0).at_least(64.0).clip(true))
-            .column(Column::remainder().at_least(120.0).clip(true));
+            .column(Column::initial(s(36.0)).at_least(s(28.0)).clip(true))
+            .column(Column::initial(s(42.0)).at_least(s(36.0)).clip(true))
+            .column(Column::initial(s(60.0)).at_least(s(50.0)).clip(true))
+            .column(Column::initial(s(48.0)).at_least(s(40.0)).clip(true))
+            .column(Column::initial(s(82.0)).at_least(s(70.0)).clip(true))
+            .column(Column::initial(s(36.0)).at_least(s(30.0)).clip(true))
+            .column(Column::exact(s(24.0)))
+            .column(Column::initial(s(112.0)).at_least(s(80.0)).clip(true))
+            .column(Column::initial(s(78.0)).at_least(s(64.0)).clip(true))
+            .column(Column::initial(s(42.0)).at_least(s(34.0)).clip(true))
+            .column(Column::initial(s(96.0)).at_least(s(64.0)).clip(true))
+            .column(Column::remainder().at_least(s(120.0)).clip(true));
 
         table
-            .header(22.0, |mut header| {
+            .header(s(22.0), |mut header| {
                 let columns: [(&str, Option<DxSortColumn>); 12] = [
                     ("Age", Some(DxSortColumn::Age)),
                     ("Band", Some(DxSortColumn::Band)),
@@ -579,7 +598,7 @@ pub(super) fn ui(app: &mut ScuApp, ui: &mut egui::Ui) {
                 }
             })
             .body(|body| {
-                body.rows(20.0, indices.len(), |mut row| {
+                body.rows(s(20.0), indices.len(), |mut row| {
                     let spot = &spots[indices[row.index()]];
                     row.col(|ui| {
                         ui.label(
@@ -616,7 +635,10 @@ pub(super) fn ui(app: &mut ScuApp, ui: &mut egui::Ui) {
                     row.col(|ui| {
                         if let Some(code) = spot.country_code() {
                             let (rect, _) = ui.allocate_exact_size(
-                                egui::vec2(crate::flags::FLAG_DRAW_W, crate::flags::FLAG_DRAW_H),
+                                egui::vec2(
+                                    s(crate::flags::FLAG_DRAW_W),
+                                    s(crate::flags::FLAG_DRAW_H),
+                                ),
                                 egui::Sense::hover(),
                             );
                             if !app.flags.paint(ui.painter(), rect, &code) {
@@ -624,7 +646,7 @@ pub(super) fn ui(app: &mut ScuApp, ui: &mut egui::Ui) {
                                     rect.center(),
                                     egui::Align2::CENTER_CENTER,
                                     code,
-                                    egui::FontId::monospace(8.0),
+                                    egui::FontId::monospace(s(8.0)),
                                     theme::text_dim(),
                                 );
                             }
@@ -680,7 +702,11 @@ pub(super) fn ui(app: &mut ScuApp, ui: &mut egui::Ui) {
 
                     let response = row.response();
                     if response.clicked() {
-                        tune_request = Some((spot.frequency_hz, spot.spotted.clone()));
+                        tune_request = Some((
+                            spot.frequency_hz,
+                            spot.spotted.clone(),
+                            spot_radio_mode(spot),
+                        ));
                     }
                     response.on_hover_text(format!(
                         "Click to tune to {} • {} de {} • {}",
@@ -718,9 +744,8 @@ pub(super) fn ui(app: &mut ScuApp, ui: &mut egui::Ui) {
         app.dx_sort = sort;
     }
 
-    if let Some((hz, call)) = tune_request {
-        app.tune_to_hz(hz as f64, false);
-        app.show_notice(format!("DX spot {call} → {}", scu_cat::format_hz(hz)));
+    if let Some((hz, call, mode)) = tune_request {
+        app.tune_to_dx_spot(hz, &call, mode);
     }
 }
 
@@ -767,6 +792,27 @@ mod tests {
         // Fallback when the cache omits the category.
         let fallback = spot("D", "20m", 14_074_000, "", "FT8");
         assert!(matches_mode(&fallback, DxModeFilter::Digital));
+    }
+
+    #[test]
+    fn radio_mode_follows_cluster_mode_and_submode() {
+        let usb = spot("A", "20m", 14_250_000, "phone", "USB");
+        let lsb = spot("B", "40m", 7_100_000, "phone", "LSB");
+        let phone_no_sub = spot("C", "20m", 14_250_000, "phone", "");
+        let phone_no_sub_low = spot("D", "40m", 7_100_000, "phone", "");
+        let cw = spot("E", "20m", 14_025_000, "cw", "CW");
+        let ft8 = spot("F", "20m", 14_074_000, "digi", "FT8");
+        assert_eq!(spot_radio_mode(&usb), Some(scu_cat::Mode::Usb));
+        assert_eq!(spot_radio_mode(&lsb), Some(scu_cat::Mode::Lsb));
+        assert_eq!(spot_radio_mode(&phone_no_sub), Some(scu_cat::Mode::Usb));
+        assert_eq!(spot_radio_mode(&phone_no_sub_low), Some(scu_cat::Mode::Lsb));
+        assert_eq!(spot_radio_mode(&cw), Some(scu_cat::Mode::CwU));
+        assert_eq!(spot_radio_mode(&ft8), Some(scu_cat::Mode::DataU));
+
+        let mut unknown = spot("G", "20m", 14_250_000, "", "");
+        assert_eq!(spot_radio_mode(&unknown), None);
+        unknown.submode = "RTTY".into();
+        assert_eq!(spot_radio_mode(&unknown), Some(scu_cat::Mode::RttyL));
     }
 
     #[test]

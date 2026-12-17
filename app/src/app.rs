@@ -230,6 +230,9 @@ pub struct AppSettings {
     /// Last inner size of the popped-out DX Cluster window.
     #[serde(default)]
     pub dx_popout_size: Option<[f32; 2]>,
+    /// UI scale for the popped-out DX Cluster window (1.0 = 100%).
+    #[serde(default = "default_dx_popout_scale")]
+    pub dx_popout_scale: f32,
     /// System-wide PTT/MOX shortcut, in canonical `global-hotkey` form
     /// (`"alt+KeyP"`, `"F13"`, ...). `None` disables it.
     #[serde(default)]
@@ -305,6 +308,7 @@ impl Default for AppSettings {
             dx_poll_secs: default_dx_poll_secs(),
             dx_show_labels: true,
             dx_popout_size: None,
+            dx_popout_scale: default_dx_popout_scale(),
             ptt_hotkey: None,
             auto_connect: false,
             voice_tx_gain: default_mic_capture_gain(),
@@ -357,6 +361,14 @@ fn default_dx_max_age_minutes() -> u32 {
 fn default_dx_poll_secs() -> u32 {
     30
 }
+
+fn default_dx_popout_scale() -> f32 {
+    1.0
+}
+
+/// Scale presets offered in the DX Cluster popout window.
+#[cfg(not(target_arch = "wasm32"))]
+const DX_POPOUT_SCALES: [f32; 7] = [0.7, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5];
 
 fn default_volume() -> f32 {
     1.0
@@ -2893,7 +2905,7 @@ impl ScuApp {
 
     /// Find the DX spot whose marker is within the click/hover threshold of
     /// `x` inside `rect`. Returns `(frequency_hz, callsign)`.
-    fn dx_spot_at(&self, rect: egui::Rect, x: f32) -> Option<(u64, String)> {
+    fn dx_spot_at(&self, rect: egui::Rect, x: f32) -> Option<(u64, String, Option<Mode>)> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let visible = self.dx_visible_spots(rect);
@@ -2901,8 +2913,13 @@ impl ScuApp {
                 .iter()
                 .min_by(|(_, a), (_, b)| (*a - x).abs().total_cmp(&(*b - x).abs()))
                 .and_then(|(spot, spot_x)| {
-                    ((*spot_x - x).abs() <= DX_SPOT_HIT_PX)
-                        .then(|| (spot.frequency_hz, spot.spotted.clone()))
+                    ((*spot_x - x).abs() <= DX_SPOT_HIT_PX).then(|| {
+                        (
+                            spot.frequency_hz,
+                            spot.spotted.clone(),
+                            dx_table::spot_radio_mode(spot),
+                        )
+                    })
                 })
         }
         #[cfg(target_arch = "wasm32")]
@@ -4145,7 +4162,7 @@ impl ScuApp {
     /// DX cluster table view (native only).
     #[cfg(not(target_arch = "wasm32"))]
     fn pane_dx_cluster(&mut self, ui: &mut egui::Ui) {
-        dx_table::ui(self, ui);
+        dx_table::ui(self, ui, 1.0);
     }
 
     /// Standalone spectrum pane, kept for custom layouts.
@@ -6883,16 +6900,36 @@ impl ScuApp {
         if response.clicked() {
             if let Some(pos) = response.interact_pointer_pos() {
                 let spot = dx_spots.then(|| self.dx_spot_at(rect, pos.x)).flatten();
-                if let Some((hz, call)) = spot {
-                    let snapped = snap_hz(hz as f64, 10);
-                    self.tune_to_hz(hz as f64, false);
-                    self.show_notice(format!("DX spot {call} → {}", scu_cat::format_hz(snapped)));
+                if let Some((hz, call, mode)) = spot {
+                    self.tune_to_dx_spot(hz, &call, mode);
                 } else {
                     let hz = hz_at(pos.x);
                     self.tune_to_hz(hz, shift);
                 }
             }
         }
+    }
+
+    /// Tune to a DX cluster spot and switch the active VFO to the mode the
+    /// cluster reported for it (when one is available).
+    fn tune_to_dx_spot(&mut self, hz: u64, callsign: &str, mode: Option<Mode>) {
+        if hz == 0 {
+            return;
+        }
+        let snapped = snap_hz(hz as f64, 10);
+        if snapped != self.active_frequency() {
+            self.tune_to_hz(hz as f64, false);
+        }
+        if let Some(mode) = mode {
+            self.set_mode_for(self.rx_sub, mode);
+        }
+        let mode_text = mode
+            .map(|mode| format!(" · {}", mode.label()))
+            .unwrap_or_default();
+        self.show_notice(format!(
+            "DX spot {callsign} → {}{mode_text}",
+            scu_cat::format_hz(snapped)
+        ));
     }
 
     fn tune_to_hz(&mut self, hz: f64, snap_khz: bool) {
@@ -7230,6 +7267,12 @@ impl ScuApp {
             let mut dock = false;
             let mut close_requested = false;
             let mut viewport_size: Option<[f32; 2]> = None;
+            #[cfg(not(target_arch = "wasm32"))]
+            let mut popout_scale = if pane == Pane::DxCluster {
+                self.settings.dx_popout_scale.clamp(0.5, 2.5)
+            } else {
+                1.0
+            };
             ctx.show_viewport_immediate(viewport_id, builder, |ui, _class| {
                 if pane == Pane::DxCluster {
                     viewport_size = ui
@@ -7259,11 +7302,47 @@ impl ScuApp {
                                     {
                                         dock = true;
                                     }
+                                    #[cfg(not(target_arch = "wasm32"))]
+                                    {
+                                        if pane == Pane::DxCluster {
+                                            egui::ComboBox::from_id_salt(("dx-popout-scale", pane))
+                                                .selected_text(format!(
+                                                    "{}%",
+                                                    (popout_scale * 100.0).round() as i32
+                                                ))
+                                                .width(64.0)
+                                                .show_ui(ui, |ui| {
+                                                    for option in DX_POPOUT_SCALES {
+                                                        ui.selectable_value(
+                                                            &mut popout_scale,
+                                                            option,
+                                                            format!(
+                                                                "{}%",
+                                                                (option * 100.0).round() as i32
+                                                            ),
+                                                        );
+                                                    }
+                                                });
+                                            ui.label(
+                                                egui::RichText::new("Scale")
+                                                    .small()
+                                                    .color(theme::text_dim()),
+                                            );
+                                        }
+                                    }
                                 },
                             );
                         });
                     });
                 egui::CentralPanel::default().show(ui, |ui| {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        if pane == Pane::DxCluster {
+                            apply_local_ui_scale(ui, popout_scale);
+                            dx_table::ui(self, ui, popout_scale);
+                            return;
+                        }
+                    }
                     self.render_pane(pane, ui, theme);
                 });
             });
@@ -7276,6 +7355,11 @@ impl ScuApp {
                     {
                         self.settings.dx_popout_size = Some(rounded);
                     }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if (self.settings.dx_popout_scale - popout_scale).abs() > 1e-4 {
+                    self.settings.dx_popout_scale = popout_scale;
+                    save_settings(&self.settings);
                 }
             }
             if dock {
@@ -8184,6 +8268,31 @@ fn scroll_steps(ui: &egui::Ui) -> i64 {
             .sum::<f32>()
             .round() as i64
     })
+}
+
+/// Apply a local UI scale to a sub-tree (fonts and spacing), without touching
+/// the global egui zoom factor used by the main window.
+#[cfg(not(target_arch = "wasm32"))]
+fn apply_local_ui_scale(ui: &mut egui::Ui, scale: f32) {
+    if (scale - 1.0).abs() < f32::EPSILON {
+        return;
+    }
+    let mut style = ui.style().as_ref().clone();
+    for font in style.text_styles.values_mut() {
+        font.size *= scale;
+    }
+    let spacing = &mut style.spacing;
+    spacing.item_spacing *= scale;
+    spacing.button_padding *= scale;
+    spacing.interact_size *= scale;
+    spacing.indent *= scale;
+    spacing.slider_width *= scale;
+    spacing.combo_width *= scale;
+    spacing.text_edit_width *= scale;
+    spacing.icon_width *= scale;
+    spacing.icon_width_inner *= scale;
+    spacing.icon_spacing *= scale;
+    ui.set_style(style);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
