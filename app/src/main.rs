@@ -4,6 +4,12 @@ mod app;
 #[cfg(not(target_arch = "wasm32"))]
 mod cat_server;
 #[cfg(not(target_arch = "wasm32"))]
+mod dxcluster_link;
+#[cfg(not(target_arch = "wasm32"))]
+mod flag_codes;
+#[cfg(not(target_arch = "wasm32"))]
+mod flags;
+#[cfg(not(target_arch = "wasm32"))]
 mod hotkeys;
 mod layout;
 mod logging;

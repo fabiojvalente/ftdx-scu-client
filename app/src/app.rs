@@ -27,7 +27,7 @@ use scu_cat::{
 use scu_client::{ConnectConfig, Event, ScuClient, ScuHandle};
 use scu_scope::Colormap;
 #[cfg(not(target_arch = "wasm32"))]
-use scu_wavelog::{default_qsy_mode, mode_from_wavelog, QsyRequest, WavelogRadioSnapshot};
+use scu_wavelog::{default_qsy_mode, mode_from_wavelog, DxSpot, QsyRequest, WavelogRadioSnapshot};
 use serde::{Deserialize, Serialize};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -49,6 +49,10 @@ use crate::widgets::{Icon, IconButton};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::cat_server::CatServerState;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "dx_table.rs"]
+mod dx_table;
 
 /// Messages from the background session engine to the UI.
 enum EngineMsg {
@@ -208,6 +212,27 @@ pub struct AppSettings {
     /// Also change the radio mode on a Wavelog QSY request.
     #[serde(default = "default_true")]
     pub wavelog_set_mode_on_qsy: bool,
+    /// Overlay DX cluster spots fetched from Wavelog's DX cache on the panadapter.
+    #[serde(default)]
+    pub dx_overlay_enabled: bool,
+    /// Base URL of the DX cluster cache (Wavelog's `dxcache_url`).
+    #[serde(default = "default_dx_cache_url")]
+    pub dx_cache_url: String,
+    /// Hide spots older than this many minutes (`0` = no limit).
+    #[serde(default = "default_dx_max_age_minutes")]
+    pub dx_max_age_minutes: u32,
+    /// How often to poll the DX cluster cache, in seconds.
+    #[serde(default = "default_dx_poll_secs")]
+    pub dx_poll_secs: u32,
+    /// Show callsign labels above DX spot markers.
+    #[serde(default = "default_true")]
+    pub dx_show_labels: bool,
+    /// Last inner size of the popped-out DX Cluster window.
+    #[serde(default)]
+    pub dx_popout_size: Option<[f32; 2]>,
+    /// UI scale for the popped-out DX Cluster window (1.0 = 100%).
+    #[serde(default = "default_dx_popout_scale")]
+    pub dx_popout_scale: f32,
     /// System-wide PTT/MOX shortcut, in canonical `global-hotkey` form
     /// (`"alt+KeyP"`, `"F13"`, ...). `None` disables it.
     #[serde(default)]
@@ -277,6 +302,13 @@ impl Default for AppSettings {
             wavelog_qsy_enabled: true,
             wavelog_qsy_port: default_wavelog_qsy_port(),
             wavelog_set_mode_on_qsy: true,
+            dx_overlay_enabled: false,
+            dx_cache_url: default_dx_cache_url(),
+            dx_max_age_minutes: default_dx_max_age_minutes(),
+            dx_poll_secs: default_dx_poll_secs(),
+            dx_show_labels: true,
+            dx_popout_size: None,
+            dx_popout_scale: default_dx_popout_scale(),
             ptt_hotkey: None,
             auto_connect: false,
             voice_tx_gain: default_mic_capture_gain(),
@@ -317,6 +349,26 @@ fn default_wavelog_radio_name() -> String {
 fn default_wavelog_qsy_port() -> u16 {
     54321
 }
+
+fn default_dx_cache_url() -> String {
+    "https://dxc.wavelog.org/dxcache".into()
+}
+
+fn default_dx_max_age_minutes() -> u32 {
+    60
+}
+
+fn default_dx_poll_secs() -> u32 {
+    30
+}
+
+fn default_dx_popout_scale() -> f32 {
+    1.0
+}
+
+/// Scale presets offered in the DX Cluster popout window.
+#[cfg(not(target_arch = "wasm32"))]
+const DX_POPOUT_SCALES: [f32; 7] = [0.7, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5];
 
 fn default_volume() -> f32 {
     1.0
@@ -383,6 +435,10 @@ const PASSBAND_GREEN_MIN_PX: f32 = 40.0;
 
 /// Height of the frequency ribbon drawn above the waterfall, in pixels.
 const SCALE_BAR_H: f32 = 34.0;
+
+/// Horizontal hit radius, in pixels, around a DX spot marker.
+#[cfg(not(target_arch = "wasm32"))]
+const DX_SPOT_HIT_PX: f32 = 7.0;
 
 /// The raw scope sweep covers about 7.5% more RF bandwidth than the span
 /// reported by `SS05`. Measured with the radio in waterfall/CENTER mode and
@@ -692,6 +748,27 @@ pub struct ScuApp {
     /// One-shot startup initialisation of the Wavelog bridge.
     #[cfg(not(target_arch = "wasm32"))]
     wavelog_initialized: bool,
+    /// Native DX cluster spot poller and overlay state.
+    #[cfg(not(target_arch = "wasm32"))]
+    dx_cluster: crate::dxcluster_link::DxClusterController,
+    /// DX cluster settings were edited but not applied yet.
+    #[cfg(not(target_arch = "wasm32"))]
+    dx_cluster_apply_pending: bool,
+    /// One-shot startup initialisation of the DX cluster poller.
+    #[cfg(not(target_arch = "wasm32"))]
+    dx_cluster_initialized: bool,
+    /// Embedded country flag atlas for DX spot callsign labels.
+    #[cfg(not(target_arch = "wasm32"))]
+    flags: crate::flags::FlagAtlas,
+    /// DX cluster table filters and sort order.
+    #[cfg(not(target_arch = "wasm32"))]
+    dx_region_filter: dx_table::DxRegionFilter,
+    #[cfg(not(target_arch = "wasm32"))]
+    dx_mode_filter: dx_table::DxModeFilter,
+    #[cfg(not(target_arch = "wasm32"))]
+    dx_band_filter: Option<String>,
+    #[cfg(not(target_arch = "wasm32"))]
+    dx_sort: dx_table::DxSort,
     /// Last observed external-PTT state, to detect rigctld key-ups.
     #[cfg(not(target_arch = "wasm32"))]
     external_ptt_seen: bool,
@@ -859,6 +936,22 @@ impl ScuApp {
             wavelog_apply_pending: false,
             #[cfg(not(target_arch = "wasm32"))]
             wavelog_initialized: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            dx_cluster: crate::dxcluster_link::DxClusterController::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            dx_cluster_apply_pending: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            dx_cluster_initialized: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            flags: crate::flags::FlagAtlas::new(&cc.egui_ctx),
+            #[cfg(not(target_arch = "wasm32"))]
+            dx_region_filter: dx_table::DxRegionFilter::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            dx_mode_filter: dx_table::DxModeFilter::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            dx_band_filter: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            dx_sort: dx_table::DxSort::default(),
             #[cfg(not(target_arch = "wasm32"))]
             external_ptt_seen: false,
             #[cfg(not(target_arch = "wasm32"))]
@@ -2611,6 +2704,231 @@ impl ScuApp {
         ));
     }
 
+    /// Spots visible in `rect` along with their pane x coordinate, sorted left
+    /// to right.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn dx_visible_spots(&self, rect: egui::Rect) -> Vec<(&DxSpot, f32)> {
+        if !self.settings.dx_overlay_enabled
+            || self.active_frequency() == 0
+            || self.span_hz <= 0.0
+            || rect.width() <= 0.0
+        {
+            return Vec::new();
+        }
+        let center = self.active_frequency() as f64 + self.scope_center_offset_hz();
+        let left_hz = self.scope_hz_at(0.0);
+        let right_hz = self.scope_hz_at(1.0);
+        let now = scu_wavelog::unix_now();
+        let max_age_secs = u64::from(self.settings.dx_max_age_minutes) * 60;
+        let mut spots: Vec<(&DxSpot, f32)> = self
+            .dx_cluster
+            .spots()
+            .iter()
+            .filter_map(|spot| {
+                let hz = spot.frequency_hz as f64;
+                if hz < left_hz || hz > right_hz {
+                    return None;
+                }
+                if max_age_secs > 0 {
+                    if let Some(when) = spot.when_unix {
+                        if now.saturating_sub(when) > max_age_secs {
+                            return None;
+                        }
+                    }
+                }
+                let x = (rect.left() + rect.width() * self.scope_pane_t(hz - center))
+                    .clamp(rect.left(), rect.right());
+                Some((spot, x))
+            })
+            .collect();
+        spots.sort_by(|a, b| a.1.total_cmp(&b.1));
+        spots
+    }
+
+    /// Draw DX cluster spot markers, callsign labels and the hover tooltip on
+    /// the spectrum/waterfall. No-op on the browser build for now.
+    fn paint_dx_spots(&self, painter: &egui::Painter, rect: egui::Rect) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.paint_dx_spots_native(painter, rect);
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (painter, rect);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn paint_dx_spots_native(&self, painter: &egui::Painter, rect: egui::Rect) {
+        let visible = self.dx_visible_spots(rect);
+        if visible.is_empty() {
+            return;
+        }
+        let pointer = painter
+            .ctx()
+            .input(|i| i.pointer.hover_pos())
+            .filter(|pos| rect.contains(*pos));
+        let hovered = pointer.and_then(|pos| {
+            visible
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| (a.1 - pos.x).abs().total_cmp(&(b.1 - pos.x).abs()))
+                .and_then(|(index, (_, x))| ((*x - pos.x).abs() <= DX_SPOT_HIT_PX).then_some(index))
+        });
+
+        let base_color = theme::freq_cyan();
+        for (index, (_, x)) in visible.iter().enumerate() {
+            let is_hovered = hovered == Some(index);
+            let color = if is_hovered {
+                theme::warn_amber()
+            } else {
+                base_color
+            };
+            let line_alpha = if is_hovered { 0.9 } else { 0.32 };
+            painter.line_segment(
+                [egui::pos2(*x, rect.top()), egui::pos2(*x, rect.bottom())],
+                egui::Stroke::new(
+                    if is_hovered { 1.5 } else { 1.0 },
+                    color.gamma_multiply(line_alpha),
+                ),
+            );
+            // A small top marker makes the spot position readable even when a
+            // label lane is unavailable.
+            painter.line_segment(
+                [
+                    egui::pos2((*x - 3.0).max(rect.left()), rect.top() + 1.5),
+                    egui::pos2((*x + 3.0).min(rect.right()), rect.top() + 1.5),
+                ],
+                egui::Stroke::new(2.5, color),
+            );
+        }
+
+        if self.settings.dx_show_labels {
+            let lane_count = (((rect.height() - 10.0) / 15.0).floor() as usize).clamp(1, 4);
+            let mut lane_end = vec![f32::NEG_INFINITY; lane_count];
+            let font = egui::FontId::monospace(10.0);
+            for (index, (spot, x)) in visible.iter().enumerate() {
+                if spot.spotted.is_empty() {
+                    continue;
+                }
+                let is_hovered = hovered == Some(index);
+                let text_color = if is_hovered {
+                    theme::warn_amber()
+                } else {
+                    theme::text()
+                };
+                let call_galley =
+                    painter.layout_no_wrap(spot.spotted.clone(), font.clone(), text_color);
+                let code = spot.country_code();
+                let show_flag = code
+                    .as_deref()
+                    .is_some_and(|code| self.flags.can_paint(code));
+                let code_galley = if show_flag {
+                    None
+                } else {
+                    code.as_ref().map(|code| {
+                        painter.layout_no_wrap(
+                            code.clone(),
+                            egui::FontId::monospace(9.0),
+                            theme::on_accent(),
+                        )
+                    })
+                };
+                let badge_w = if show_flag {
+                    crate::flags::FLAG_DRAW_W
+                } else {
+                    code_galley
+                        .as_ref()
+                        .map(|galley| galley.size().x + 6.0)
+                        .unwrap_or(0.0)
+                };
+                let badge_gap = if show_flag || code_galley.is_some() {
+                    3.0
+                } else {
+                    0.0
+                };
+                let width = 4.0 + badge_w + badge_gap + call_galley.size().x + 4.0;
+                let left = (*x - width / 2.0).clamp(
+                    rect.left() + 2.0,
+                    (rect.right() - width - 2.0).max(rect.left() + 2.0),
+                );
+                let Some(lane) = lane_end.iter().position(|end| left > *end + 4.0) else {
+                    continue;
+                };
+                let y = rect.top() + 5.0 + lane as f32 * 15.0;
+                if y + 14.0 > rect.bottom() {
+                    continue;
+                }
+                lane_end[lane] = left + width;
+                let chip = egui::Rect::from_min_size(egui::pos2(left, y), egui::vec2(width, 14.0));
+                let bg = theme::inset_bg();
+                painter.rect_filled(
+                    chip,
+                    2.0,
+                    egui::Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), 215),
+                );
+                let mut cursor = left + 4.0;
+                if show_flag {
+                    let flag_rect = egui::Rect::from_min_size(
+                        egui::pos2(cursor, y + 1.0),
+                        egui::vec2(crate::flags::FLAG_DRAW_W, crate::flags::FLAG_DRAW_H),
+                    );
+                    if let Some(code) = code.as_deref() {
+                        let _ = self.flags.paint(painter, flag_rect, code);
+                    }
+                    cursor += badge_w + badge_gap;
+                } else if let Some(code_galley) = code_galley {
+                    let badge = egui::Rect::from_min_size(
+                        egui::pos2(cursor, y + 1.0),
+                        egui::vec2(badge_w, 12.0),
+                    );
+                    painter.rect_filled(badge, 2.0, theme::accent());
+                    let code_offset = (12.0 - code_galley.size().y).max(0.0) / 2.0;
+                    painter.galley(
+                        egui::pos2(cursor + 3.0, y + 1.0 + code_offset),
+                        code_galley,
+                        theme::on_accent(),
+                    );
+                    cursor += badge_w + badge_gap;
+                }
+                painter.galley(egui::pos2(cursor, y + 1.0), call_galley, text_color);
+            }
+        }
+
+        let Some(pos) = pointer else {
+            return;
+        };
+        let Some(index) = hovered else {
+            return;
+        };
+        let (spot, _) = visible[index];
+        paint_dx_tooltip(painter, rect, pos, spot);
+    }
+
+    /// Find the DX spot whose marker is within the click/hover threshold of
+    /// `x` inside `rect`. Returns `(frequency_hz, callsign)`.
+    fn dx_spot_at(&self, rect: egui::Rect, x: f32) -> Option<(u64, String, Option<Mode>)> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let visible = self.dx_visible_spots(rect);
+            visible
+                .iter()
+                .min_by(|(_, a), (_, b)| (*a - x).abs().total_cmp(&(*b - x).abs()))
+                .and_then(|(spot, spot_x)| {
+                    ((*spot_x - x).abs() <= DX_SPOT_HIT_PX).then(|| {
+                        (
+                            spot.frequency_hz,
+                            spot.spotted.clone(),
+                            dx_table::spot_radio_mode(spot),
+                        )
+                    })
+                })
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (rect, x);
+            None
+        }
+    }
+
     /// Frequency ribbon drawn next to the waterfall in the style of kiwisdr: a
     /// solid bar carrying tick marks and frequency labels, with the passband
     /// bracket across its top.
@@ -2899,6 +3217,36 @@ impl ScuApp {
                     ui.separator();
                     ui.menu_button("Layouts", |ui| self.layouts_menu(ui));
                     ui.menu_button("Panels", |ui| self.panels_menu(ui));
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let popped = self.is_popped(Pane::DxCluster);
+                        let label = if popped {
+                            "DX Cluster (floating)"
+                        } else {
+                            "DX Cluster"
+                        };
+                        let tip = if popped {
+                            "Focus the floating DX Cluster window"
+                        } else {
+                            "Open the DX Cluster table in its own window (popped out)"
+                        };
+                        if ui
+                            .add(egui::Button::new(egui::RichText::new(label).small()))
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
+                            if popped {
+                                let viewport_id =
+                                    egui::ViewportId::from_hash_of(("scu-popout", Pane::DxCluster));
+                                ui.ctx().send_viewport_cmd_to(
+                                    viewport_id,
+                                    egui::ViewportCommand::Focus,
+                                );
+                            } else {
+                                self.request_popout(Pane::DxCluster);
+                            }
+                        }
+                    }
                     ui.menu_button(
                         format!("Theme: {}", self.settings.theme_kind.label()),
                         |ui| self.theme_menu(ui),
@@ -2912,6 +3260,13 @@ impl ScuApp {
                     #[cfg(not(target_arch = "wasm32"))]
                     if self.settings.wavelog_enabled {
                         let (color, text, tip) = self.wavelog_badge();
+                        ui.separator();
+                        ui.label(egui::RichText::new(text).small().color(color))
+                            .on_hover_text(tip);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if self.settings.dx_overlay_enabled {
+                        let (color, text, tip) = self.dx_cluster_badge();
                         ui.separator();
                         ui.label(egui::RichText::new(text).small().color(color))
                             .on_hover_text(tip);
@@ -3804,6 +4159,12 @@ impl ScuApp {
         });
     }
 
+    /// DX cluster table view (native only).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn pane_dx_cluster(&mut self, ui: &mut egui::Ui) {
+        dx_table::ui(self, ui, 1.0);
+    }
+
     /// Standalone spectrum pane, kept for custom layouts.
     fn pane_spectrum(&mut self, ui: &mut egui::Ui) {
         let size = ui.available_size();
@@ -3812,7 +4173,8 @@ impl ScuApp {
             egui::Sense::click(),
         );
         self.paint_spectrum(&painter, response.rect);
-        self.tune_interaction(&response, &painter, response.rect);
+        self.paint_dx_spots(&painter, response.rect);
+        self.tune_interaction(&response, &painter, response.rect, true);
     }
 
     /// Standalone waterfall pane, kept for custom layouts.
@@ -3829,10 +4191,11 @@ impl ScuApp {
             egui::Rect::from_min_max(egui::pos2(full.left(), full.top() + scale_h), full.max);
 
         self.waterfall.paint(&painter, plot_rect);
+        self.paint_dx_spots(&painter, plot_rect);
         self.paint_scope_info(&painter, plot_rect);
         self.paint_frequency_scale(&painter, scale_rect);
         self.paint_carrier(&painter, full);
-        self.tune_interaction(&response, &painter, plot_rect);
+        self.tune_interaction(&response, &painter, plot_rect, true);
     }
 
     /// Combined panadapter pane: the frequency ribbon sits between the
@@ -3863,10 +4226,12 @@ impl ScuApp {
         }
 
         if !show_waterfall {
-            // Spectrum only: no split, fill the pane.
+            // Spectrum only: no split, fill the pane. DX spots are only drawn
+            // on the waterfall part of the panadapter, so there is no spot
+            // overlay (or spot hit-testing) here.
             let (response, painter) = ui.allocate_painter(full.size(), egui::Sense::click());
             self.paint_spectrum(&painter, response.rect);
-            self.tune_interaction(&response, &painter, response.rect);
+            self.tune_interaction(&response, &painter, response.rect, false);
             return;
         }
 
@@ -3880,10 +4245,11 @@ impl ScuApp {
             let plot_rect =
                 egui::Rect::from_min_max(egui::pos2(rect.left(), rect.top() + scale_h), rect.max);
             self.waterfall.paint(&painter, plot_rect);
+            self.paint_dx_spots(&painter, plot_rect);
             self.paint_scope_info(&painter, plot_rect);
             self.paint_frequency_scale(&painter, scale_rect);
             self.paint_carrier(&painter, rect);
-            self.tune_interaction(&response, &painter, plot_rect);
+            self.tune_interaction(&response, &painter, plot_rect, true);
             return;
         }
 
@@ -3917,9 +4283,10 @@ impl ScuApp {
                     rect.max,
                 );
                 self.waterfall.paint(&painter, plot_rect);
+                self.paint_dx_spots(&painter, plot_rect);
                 self.paint_scope_info(&painter, plot_rect);
                 self.paint_frequency_scale(&painter, scale_rect);
-                self.tune_interaction(&response, &painter, plot_rect);
+                self.tune_interaction(&response, &painter, plot_rect, true);
             });
 
         // Persist the divider position once the separator drag ends, so the
@@ -3938,7 +4305,8 @@ impl ScuApp {
 
         let (response, painter) = ui.allocate_painter(ui.available_size(), egui::Sense::click());
         self.paint_spectrum(&painter, response.rect);
-        self.tune_interaction(&response, &painter, response.rect);
+        // DX cluster spots are shown on the waterfall half only.
+        self.tune_interaction(&response, &painter, response.rect, false);
 
         // Carrier line through the whole pane, drawn on top of both halves.
         self.paint_carrier(&ui.painter_at(full), full);
@@ -3971,7 +4339,12 @@ impl ScuApp {
     pub(crate) fn render_pane(&mut self, pane: Pane, ui: &mut egui::Ui, _theme: theme::Theme) {
         let scrolls = !matches!(
             pane,
-            Pane::Panadapter | Pane::Spectrum | Pane::Waterfall | Pane::VfoA | Pane::VfoB
+            Pane::Panadapter
+                | Pane::Spectrum
+                | Pane::Waterfall
+                | Pane::VfoA
+                | Pane::VfoB
+                | Pane::DxCluster
         );
         if scrolls {
             egui::ScrollArea::vertical()
@@ -3997,6 +4370,12 @@ impl ScuApp {
             Pane::Receiver => self.pane_receiver(ui),
             Pane::Meters => self.pane_meters(ui),
             Pane::Scope => self.pane_scope(ui),
+            Pane::DxCluster => {
+                #[cfg(not(target_arch = "wasm32"))]
+                self.pane_dx_cluster(ui);
+                #[cfg(target_arch = "wasm32")]
+                ui.label("Not available in the browser build.");
+            }
             Pane::Audio => self.pane_audio(ui),
             Pane::CatConsole => self.pane_cat_console(ui),
             Pane::CatServer => {
@@ -5597,8 +5976,11 @@ impl ScuApp {
         #[cfg(target_arch = "wasm32")]
         {
             ui.label(
-                egui::RichText::new("Wavelog integration is not available in the browser build.")
-                    .color(theme::text_dim()),
+                egui::RichText::new(
+                    "Wavelog integration and the DX cluster overlay are not available \
+                     in the browser build.",
+                )
+                .color(theme::text_dim()),
             );
         }
 
@@ -5823,6 +6205,149 @@ impl ScuApp {
             if let Some(error) = &self.wavelog.last_error {
                 ui.label(egui::RichText::new(error).small().color(theme::tx_red()));
             }
+
+            ui.add_space(10.0);
+            theme::section(ui, "DX cluster overlay & table");
+            ui.label(
+                egui::RichText::new(
+                    "Poll recent DX spots from Wavelog's DX cluster cache for the panadapter \
+                     overlay and the DX Cluster table pane. Click a marker or table row to \
+                     tune to the spotted frequency.",
+                )
+                .small()
+                .color(theme::text_faint()),
+            );
+
+            let mut dx_dirty = false;
+            let mut dx_enabled = self.settings.dx_overlay_enabled;
+            if ui
+                .checkbox(&mut dx_enabled, "Enable DX cluster overlay and table feed")
+                .changed()
+            {
+                self.settings.dx_overlay_enabled = dx_enabled;
+                dx_dirty = true;
+            }
+            ui.add_enabled_ui(dx_enabled, |ui| {
+                egui::Grid::new("dx-cluster")
+                    .num_columns(2)
+                    .spacing([10.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("Cache URL");
+                        dx_dirty |= ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.settings.dx_cache_url)
+                                    .desired_width(220.0)
+                                    .hint_text("https://dxc.wavelog.org/dxcache"),
+                            )
+                            .changed();
+                        ui.end_row();
+
+                        ui.label("Max age");
+                        ui.horizontal(|ui| {
+                            dx_dirty |= ui
+                                .add(
+                                    egui::DragValue::new(&mut self.settings.dx_max_age_minutes)
+                                        .range(0..=720)
+                                        .speed(1.0),
+                                )
+                                .changed();
+                            ui.label("min (0 = no limit)");
+                        });
+                        ui.end_row();
+
+                        ui.label("Poll every");
+                        ui.horizontal(|ui| {
+                            dx_dirty |= ui
+                                .add(
+                                    egui::DragValue::new(&mut self.settings.dx_poll_secs)
+                                        .range(10..=600)
+                                        .speed(1.0),
+                                )
+                                .changed();
+                            ui.label("s");
+                        });
+                        ui.end_row();
+                    });
+                dx_dirty |= ui
+                    .checkbox(
+                        &mut self.settings.dx_show_labels,
+                        "Show callsign labels and flags",
+                    )
+                    .changed();
+                ui.label(
+                    egui::RichText::new(
+                        "Use your Wavelog instance's Global Options → DXCluster → \
+                         Provider of DXClusterCache URL. The default public cache \
+                         (dxc.wavelog.org/dxcache) needs no API key.",
+                    )
+                    .small()
+                    .color(theme::text_faint()),
+                );
+            });
+            if dx_dirty {
+                self.dx_cluster_apply_pending = true;
+                save_settings(&self.settings);
+            }
+            ui.horizontal(|ui| {
+                let label = if self.dx_cluster_apply_pending {
+                    "Apply DX overlay changes"
+                } else {
+                    "Apply DX overlay"
+                };
+                if ui.button(label).clicked() {
+                    self.apply_dx_cluster_settings(&ctx);
+                }
+            });
+            if self.dx_cluster_apply_pending {
+                ui.label(
+                    egui::RichText::new(
+                        "Changes are saved but not active until you click Apply DX overlay.",
+                    )
+                    .small()
+                    .color(theme::warn_amber()),
+                );
+            }
+            if let Some(config) = self.dx_cluster.active() {
+                let count = self.dx_cluster.spots().len();
+                let status = format!("Polling {} · {count} spot(s)", config.cache_url);
+                ui.label(egui::RichText::new(status).small().color(theme::rx_green()));
+                if let Some(at) = self.dx_cluster.last_update {
+                    let secs = at.elapsed().as_secs();
+                    let when = if secs < 2 {
+                        "just now".to_string()
+                    } else if secs < 60 {
+                        format!("{secs}s ago")
+                    } else {
+                        format!("{}m ago", secs / 60)
+                    };
+                    ui.label(
+                        egui::RichText::new(format!("Last spot fetch: {when}"))
+                            .small()
+                            .color(theme::text_dim()),
+                    );
+                } else if self.dx_cluster.last_error.is_none() {
+                    ui.label(
+                        egui::RichText::new("Waiting for first spot fetch…")
+                            .small()
+                            .color(theme::text_dim()),
+                    );
+                }
+            } else if dx_enabled {
+                ui.label(
+                    egui::RichText::new("Not running")
+                        .small()
+                        .color(theme::text_dim()),
+                );
+            } else {
+                ui.label(
+                    egui::RichText::new("Disabled")
+                        .small()
+                        .color(theme::text_dim()),
+                );
+            }
+            if let Some(error) = &self.dx_cluster.last_error {
+                ui.label(egui::RichText::new(error).small().color(theme::tx_red()));
+            }
         }
     }
 
@@ -5869,6 +6394,40 @@ impl ScuApp {
         self.wavelog.set_connected(connected);
         let snapshot = self.wavelog_snapshot();
         self.wavelog.publish_snapshot(snapshot);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn dx_cluster_config_from_settings(&self) -> crate::dxcluster_link::DxClusterConfig {
+        crate::dxcluster_link::DxClusterConfig {
+            cache_url: self.settings.dx_cache_url.clone(),
+            max_age_minutes: self.settings.dx_max_age_minutes,
+            poll_secs: self.settings.dx_poll_secs,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn apply_dx_cluster_settings(&mut self, ctx: &egui::Context) {
+        save_settings(&self.settings);
+        self.dx_cluster_apply_pending = false;
+        let config = self
+            .settings
+            .dx_overlay_enabled
+            .then(|| self.dx_cluster_config_from_settings());
+        self.dx_cluster.apply(config, ctx);
+    }
+
+    /// Poll the DX cluster cache for the active band and drain results. Runs
+    /// every frame after the CAT state has been updated.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn poll_dx_cluster(&mut self, ctx: &egui::Context) {
+        if !self.dx_cluster_initialized {
+            self.dx_cluster_initialized = true;
+            if self.settings.dx_overlay_enabled {
+                let config = self.dx_cluster_config_from_settings();
+                self.dx_cluster.apply(Some(config), ctx);
+            }
+        }
+        self.dx_cluster.drain();
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -5979,6 +6538,34 @@ impl ScuApp {
                     .last_error
                     .clone()
                     .unwrap_or_else(|| "Wavelog integration is not running".to_string()),
+            )
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn dx_cluster_badge(&self) -> (egui::Color32, &'static str, String) {
+        if let Some(error) = &self.dx_cluster.last_error {
+            return (theme::tx_red(), "DX !", error.clone());
+        }
+        if self.dx_cluster.active().is_none() {
+            return (
+                theme::tx_red(),
+                "DX !",
+                "DX cluster poller is not running".to_string(),
+            );
+        }
+        if self.dx_cluster.last_update.is_some() {
+            let count = self.dx_cluster.spots().len();
+            (
+                theme::rx_green(),
+                "DX",
+                format!("{count} cached DX spot(s)"),
+            )
+        } else {
+            (
+                theme::warn_amber(),
+                "DX …",
+                "Fetching DX cluster spots…".to_string(),
             )
         }
     }
@@ -6253,6 +6840,7 @@ impl ScuApp {
         response: &egui::Response,
         painter: &egui::Painter,
         rect: egui::Rect,
+        dx_spots: bool,
     ) {
         if self.active_frequency() == 0 || rect.width() <= 0.0 {
             return;
@@ -6263,45 +6851,85 @@ impl ScuApp {
         };
 
         let shift = response.ctx.input(|i| i.modifiers.shift);
+        let hover_spot = dx_spots
+            .then(|| {
+                response
+                    .hover_pos()
+                    .and_then(|pos| self.dx_spot_at(rect, pos.x))
+            })
+            .flatten();
 
-        if let Some(pos) = response.hover_pos() {
-            let stroke = egui::Stroke::new(1.0, theme::text_dim());
-            painter.line_segment(
-                [
-                    egui::pos2(pos.x, rect.top()),
-                    egui::pos2(pos.x, rect.bottom()),
-                ],
-                stroke,
+        if hover_spot.is_none() {
+            if let Some(pos) = response.hover_pos() {
+                let stroke = egui::Stroke::new(1.0, theme::text_dim());
+                painter.line_segment(
+                    [
+                        egui::pos2(pos.x, rect.top()),
+                        egui::pos2(pos.x, rect.bottom()),
+                    ],
+                    stroke,
+                );
+                // With shift held the readout previews the nearest kHz, matching
+                // what a shift-click will tune to.
+                let label = if shift {
+                    format!(
+                        "{} (1 kHz)",
+                        format_hz_label(snap_hz(hz_at(pos.x), 1_000) as f64)
+                    )
+                } else {
+                    format_hz_label(hz_at(pos.x))
+                };
+                painter.text(
+                    egui::pos2((pos.x + 4.0).min(rect.right() - 140.0), rect.top() + 3.0),
+                    egui::Align2::LEFT_TOP,
+                    label,
+                    egui::FontId::monospace(12.0),
+                    theme::warn_amber(),
+                );
+            }
+
+            response.clone().on_hover_text(
+                "Click to tune • Shift-click to snap to the nearest kHz • Scroll the VFO to step",
             );
-            // With shift held the readout previews the nearest kHz, matching
-            // what a shift-click will tune to.
-            let label = if shift {
-                format!(
-                    "{} (1 kHz)",
-                    format_hz_label(snap_hz(hz_at(pos.x), 1_000) as f64)
-                )
-            } else {
-                format_hz_label(hz_at(pos.x))
-            };
-            painter.text(
-                egui::pos2((pos.x + 4.0).min(rect.right() - 140.0), rect.top() + 3.0),
-                egui::Align2::LEFT_TOP,
-                label,
-                egui::FontId::monospace(12.0),
-                theme::warn_amber(),
-            );
+        } else {
+            response
+                .clone()
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
         }
-
-        response.clone().on_hover_text(
-            "Click to tune • Shift-click to snap to the nearest kHz • Scroll the VFO to step",
-        );
 
         if response.clicked() {
             if let Some(pos) = response.interact_pointer_pos() {
-                let hz = hz_at(pos.x);
-                self.tune_to_hz(hz, shift);
+                let spot = dx_spots.then(|| self.dx_spot_at(rect, pos.x)).flatten();
+                if let Some((hz, call, mode)) = spot {
+                    self.tune_to_dx_spot(hz, &call, mode);
+                } else {
+                    let hz = hz_at(pos.x);
+                    self.tune_to_hz(hz, shift);
+                }
             }
         }
+    }
+
+    /// Tune to a DX cluster spot and switch the active VFO to the mode the
+    /// cluster reported for it (when one is available).
+    fn tune_to_dx_spot(&mut self, hz: u64, callsign: &str, mode: Option<Mode>) {
+        if hz == 0 {
+            return;
+        }
+        let snapped = snap_hz(hz as f64, 10);
+        if snapped != self.active_frequency() {
+            self.tune_to_hz(hz as f64, false);
+        }
+        if let Some(mode) = mode {
+            self.set_mode_for(self.rx_sub, mode);
+        }
+        let mode_text = mode
+            .map(|mode| format!(" · {}", mode.label()))
+            .unwrap_or_default();
+        self.show_notice(format!(
+            "DX spot {callsign} → {}{mode_text}",
+            scu_cat::format_hz(snapped)
+        ));
     }
 
     fn tune_to_hz(&mut self, hz: f64, snap_khz: bool) {
@@ -6344,6 +6972,8 @@ impl eframe::App for ScuApp {
         self.poll();
         #[cfg(not(target_arch = "wasm32"))]
         self.poll_wavelog(ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.poll_dx_cluster(ctx);
         #[cfg(not(target_arch = "wasm32"))]
         self.reconcile_external_ptt();
         #[cfg(not(target_arch = "wasm32"))]
@@ -6422,6 +7052,9 @@ impl eframe::App for ScuApp {
     fn on_exit(&mut self) {
         self.stop_tx();
         self.wavelog.stop();
+        self.dx_cluster.stop();
+        // Persist the latest DX Cluster popout size if it was still open.
+        save_settings(&self.settings);
     }
 }
 
@@ -6613,14 +7246,40 @@ impl ScuApp {
         let popped = self.layouts.popped.clone();
         for pane in popped {
             let viewport_id = egui::ViewportId::from_hash_of(("scu-popout", pane));
+            // The DX Cluster table has twelve columns; give its window enough
+            // room on open that every column is visible without scrolling,
+            // reusing the size this window was last closed at.
+            let (initial_size, min_size) = if pane == Pane::DxCluster {
+                let size = self
+                    .settings
+                    .dx_popout_size
+                    .map(|[w, h]| [w.max(700.0), h.max(300.0)])
+                    .unwrap_or([980.0, 560.0]);
+                (size, [700.0, 300.0])
+            } else {
+                ([420.0, 360.0], [260.0, 180.0])
+            };
             let builder = egui::ViewportBuilder::default()
                 .with_title(format!("SCU-LAN10 \u{2014} {}", pane.title()))
-                .with_inner_size([420.0, 360.0])
-                .with_min_inner_size([260.0, 180.0]);
+                .with_inner_size(initial_size)
+                .with_min_inner_size(min_size);
             let theme = self.theme;
             let mut dock = false;
             let mut close_requested = false;
+            let mut viewport_size: Option<[f32; 2]> = None;
+            #[cfg(not(target_arch = "wasm32"))]
+            let mut popout_scale = if pane == Pane::DxCluster {
+                self.settings.dx_popout_scale.clamp(0.5, 2.5)
+            } else {
+                1.0
+            };
             ctx.show_viewport_immediate(viewport_id, builder, |ui, _class| {
+                if pane == Pane::DxCluster {
+                    viewport_size = ui
+                        .ctx()
+                        .input(|i| i.viewport().inner_rect)
+                        .map(|rect| [rect.width(), rect.height()]);
+                }
                 if ui.ctx().input(|i| i.viewport().close_requested()) {
                     close_requested = true;
                 }
@@ -6643,16 +7302,81 @@ impl ScuApp {
                                     {
                                         dock = true;
                                     }
+                                    #[cfg(not(target_arch = "wasm32"))]
+                                    {
+                                        if pane == Pane::DxCluster {
+                                            egui::ComboBox::from_id_salt(("dx-popout-scale", pane))
+                                                .selected_text(format!(
+                                                    "{}%",
+                                                    (popout_scale * 100.0).round() as i32
+                                                ))
+                                                .width(64.0)
+                                                .show_ui(ui, |ui| {
+                                                    for option in DX_POPOUT_SCALES {
+                                                        ui.selectable_value(
+                                                            &mut popout_scale,
+                                                            option,
+                                                            format!(
+                                                                "{}%",
+                                                                (option * 100.0).round() as i32
+                                                            ),
+                                                        );
+                                                    }
+                                                });
+                                            ui.label(
+                                                egui::RichText::new("Scale")
+                                                    .small()
+                                                    .color(theme::text_dim()),
+                                            );
+                                        }
+                                    }
                                 },
                             );
                         });
                     });
                 egui::CentralPanel::default().show(ui, |ui| {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        if pane == Pane::DxCluster {
+                            apply_local_ui_scale(ui, popout_scale);
+                            dx_table::ui(self, ui, popout_scale);
+                            return;
+                        }
+                    }
                     self.render_pane(pane, ui, theme);
                 });
             });
-            if dock || close_requested {
+            if pane == Pane::DxCluster {
+                if let Some([width, height]) = viewport_size {
+                    let rounded = [width.round(), height.round()];
+                    if rounded[0] > 0.0
+                        && rounded[1] > 0.0
+                        && self.settings.dx_popout_size != Some(rounded)
+                    {
+                        self.settings.dx_popout_size = Some(rounded);
+                    }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if (self.settings.dx_popout_scale - popout_scale).abs() > 1e-4 {
+                    self.settings.dx_popout_scale = popout_scale;
+                    save_settings(&self.settings);
+                }
+            }
+            if dock {
                 self.dock_pane(pane);
+                if pane == Pane::DxCluster {
+                    save_settings(&self.settings);
+                }
+            } else if close_requested {
+                if pane == Pane::DxCluster {
+                    // Closing the floating DX Cluster window should just close
+                    // it, not re-dock it into the main window. Leave the pane
+                    // hidden so the toolbar button / Panels menu can reopen it.
+                    self.set_pane_shown(pane, false);
+                    save_settings(&self.settings);
+                } else {
+                    self.dock_pane(pane);
+                }
             }
         }
     }
@@ -7543,6 +8267,147 @@ fn scroll_steps(ui: &egui::Ui) -> i64 {
             })
             .sum::<f32>()
             .round() as i64
+    })
+}
+
+/// Apply a local UI scale to a sub-tree (fonts and spacing), without touching
+/// the global egui zoom factor used by the main window.
+#[cfg(not(target_arch = "wasm32"))]
+fn apply_local_ui_scale(ui: &mut egui::Ui, scale: f32) {
+    if (scale - 1.0).abs() < f32::EPSILON {
+        return;
+    }
+    let mut style = ui.style().as_ref().clone();
+    for font in style.text_styles.values_mut() {
+        font.size *= scale;
+    }
+    let spacing = &mut style.spacing;
+    spacing.item_spacing *= scale;
+    spacing.button_padding *= scale;
+    spacing.interact_size *= scale;
+    spacing.indent *= scale;
+    spacing.slider_width *= scale;
+    spacing.combo_width *= scale;
+    spacing.text_edit_width *= scale;
+    spacing.icon_width *= scale;
+    spacing.icon_width_inner *= scale;
+    spacing.icon_spacing *= scale;
+    ui.set_style(style);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn paint_dx_tooltip(painter: &egui::Painter, rect: egui::Rect, pointer: egui::Pos2, spot: &DxSpot) {
+    let mode = if !spot.submode.is_empty() {
+        spot.submode.as_str()
+    } else {
+        spot.mode.as_str()
+    };
+    let mut lines = Vec::new();
+    let mut title = String::new();
+    if let Some(code) = spot.country_code() {
+        title.push_str(&code);
+        title.push_str("  ");
+    }
+    title.push_str(&spot.spotted);
+    if !mode.is_empty() {
+        title.push_str(&format!("  {mode}"));
+    }
+    lines.push(title);
+
+    let mut meta = vec![format_hz_label(spot.frequency_hz as f64)];
+    if !spot.band.is_empty() {
+        meta.push(spot.band.clone());
+    }
+    lines.push(meta.join("  ·  "));
+
+    let mut info = Vec::new();
+    if !spot.spotter.is_empty() {
+        info.push(format!("de {}", spot.spotter));
+    }
+    if !spot.source.is_empty() {
+        info.push(spot.source.clone());
+    }
+    if let Some(age) = format_dx_age(spot.when_unix) {
+        info.push(age);
+    }
+    if !spot.entity.is_empty() {
+        if spot.continent.is_empty() {
+            info.push(spot.entity.clone());
+        } else {
+            info.push(format!("{} ({})", spot.entity, spot.continent));
+        }
+    }
+    if !info.is_empty() {
+        lines.push(info.join("  ·  "));
+    }
+
+    let mut refs = Vec::new();
+    for (label, value) in [
+        ("POTA", &spot.pota_ref),
+        ("SOTA", &spot.sota_ref),
+        ("IOTA", &spot.iota_ref),
+        ("WWFF", &spot.wwff_ref),
+    ] {
+        if !value.is_empty() {
+            refs.push(format!("{label} {value}"));
+        }
+    }
+    if spot.is_contest {
+        refs.push(if spot.contest_name.is_empty() {
+            "Contest".to_string()
+        } else {
+            format!("Contest: {}", spot.contest_name)
+        });
+    }
+    if !refs.is_empty() {
+        lines.push(refs.join("  ·  "));
+    }
+
+    if !spot.message.is_empty() {
+        lines.push(spot.message.chars().take(72).collect());
+    }
+    lines.push("Click marker to tune".to_string());
+
+    let galley = painter.layout(
+        lines.join("\n"),
+        egui::FontId::proportional(11.0),
+        theme::text(),
+        300.0,
+    );
+    let pad = egui::vec2(6.0, 4.0);
+    let size = galley.size() + pad * 2.0;
+    let mut origin = pointer + egui::vec2(10.0, 12.0);
+    if origin.x + size.x > rect.right() {
+        origin.x = pointer.x - size.x - 10.0;
+    }
+    if origin.y + size.y > rect.bottom() {
+        origin.y = pointer.y - size.y - 8.0;
+    }
+    origin.x = origin.x.max(rect.left() + 2.0);
+    origin.y = origin.y.max(rect.top() + 2.0);
+    let box_rect = egui::Rect::from_min_size(origin, size);
+    let bg = theme::card_bg();
+    let bg = egui::Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), 240);
+    painter.rect(
+        box_rect,
+        4.0,
+        bg,
+        egui::Stroke::new(1.0, theme::outline()),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(origin + pad, galley, theme::text());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn format_dx_age(when_unix: Option<u64>) -> Option<String> {
+    let when = when_unix?;
+    let age = scu_wavelog::unix_now().saturating_sub(when);
+    Some(if age < 60 {
+        format!("{age}s ago")
+    } else if age < 3600 {
+        format!("{}m ago", age / 60)
+    } else {
+        format!("{}h{}m ago", age / 3600, (age % 3600) / 60)
     })
 }
 
