@@ -1,11 +1,10 @@
-//! Native DX cluster spot polling for the panadapter overlay.
+//! Native DX cluster spot polling for the panadapter overlay and table view.
 //!
 //! The UI thread owns this controller. A single worker polls the DX cluster
 //! cache (Wavelog's `dxcache_url`, default the public DXClusterAPI instance)
-//! for the band of the active VFO, re-fetching immediately when the band
-//! changes and otherwise once per configured poll interval. Spots are handed
-//! back to the UI thread over an mpsc channel; painting and click handling stay
-//! in [`crate::app`].
+//! for all cached spots at the configured interval. Filtering by band, region,
+//! mode and time happens locally in the UI, matching Wavelog's own bandmap.
+//! Spots are handed back to the UI thread over an mpsc channel.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -20,8 +19,7 @@ use web_time::Instant;
 
 const MIN_POLL_SECS: u32 = 10;
 const MAX_POLL_SECS: u32 = 600;
-/// Upper bound on each worker sleep so band changes and stop requests are
-/// noticed quickly even if a condvar notification is missed.
+/// Upper bound on each worker sleep so stop requests are noticed quickly.
 const WAKE_SLICE: Duration = Duration::from_millis(250);
 
 /// Settings needed to run the DX cluster spot poller.
@@ -41,21 +39,9 @@ impl DxClusterConfig {
     }
 }
 
-struct Shared {
-    band: Option<String>,
-}
-
 enum DxEvent {
-    Spots {
-        generation: u64,
-        band: String,
-        spots: Vec<DxSpot>,
-    },
-    Error {
-        generation: u64,
-        band: String,
-        error: String,
-    },
+    Spots { generation: u64, spots: Vec<DxSpot> },
+    Error { generation: u64, error: String },
 }
 
 /// UI-side owner of the DX cluster poller and its latest spot list.
@@ -64,11 +50,9 @@ pub struct DxClusterController {
     rx: Receiver<DxEvent>,
     generation: u64,
     stop: Option<Arc<AtomicBool>>,
-    shared: Option<Arc<(Mutex<Shared>, Condvar)>>,
+    wake: Option<Arc<(Mutex<()>, Condvar)>>,
     active: Option<DxClusterConfig>,
     spots: Vec<DxSpot>,
-    spots_band: String,
-    requested_band: Option<String>,
 
     /// Time of the last successful spot fetch.
     pub last_update: Option<Instant>,
@@ -84,11 +68,9 @@ impl DxClusterController {
             rx,
             generation: 0,
             stop: None,
-            shared: None,
+            wake: None,
             active: None,
             spots: Vec::new(),
-            spots_band: String::new(),
-            requested_band: None,
             last_update: None,
             last_error: None,
         }
@@ -99,14 +81,9 @@ impl DxClusterController {
         self.active.as_ref()
     }
 
-    /// Latest spot list for the requested band.
+    /// Latest spot list (all bands, filtered by max age on arrival).
     pub fn spots(&self) -> &[DxSpot] {
         &self.spots
-    }
-
-    /// Band currently requested from the cache, if any.
-    pub fn requested_band(&self) -> Option<&str> {
-        self.requested_band.as_deref()
     }
 
     /// Start, restart, or stop the poller. `None` stops it.
@@ -124,10 +101,10 @@ impl DxClusterController {
         };
 
         let generation = self.generation;
-        let shared = Arc::new((Mutex::new(Shared { band: None }), Condvar::new()));
+        let wake = Arc::new((Mutex::new(()), Condvar::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let tx = self.tx.clone();
-        let worker_shared = Arc::clone(&shared);
+        let worker_wake = Arc::clone(&wake);
         let worker_stop = Arc::clone(&stop);
         let worker_ctx = ctx.clone();
         let worker_config = config.clone();
@@ -137,7 +114,7 @@ impl DxClusterController {
                 poll_loop(
                     client,
                     worker_config,
-                    worker_shared,
+                    worker_wake,
                     worker_stop,
                     tx,
                     generation,
@@ -148,7 +125,7 @@ impl DxClusterController {
             self.last_error = Some(format!("failed to start DX cluster worker: {error}"));
             return;
         }
-        self.shared = Some(shared);
+        self.wake = Some(wake);
         self.stop = Some(stop);
         self.active = Some(config);
     }
@@ -163,56 +140,20 @@ impl DxClusterController {
         if let Some(stop) = self.stop.take() {
             stop.store(true, Ordering::Relaxed);
         }
-        if let Some(shared) = self.shared.take() {
-            let (_, cv) = &*shared;
-            cv.notify_all();
+        if let Some(wake) = self.wake.take() {
+            wake.1.notify_all();
         }
         self.active = None;
         self.spots.clear();
-        self.spots_band.clear();
-        self.requested_band = None;
         self.last_update = None;
         self.last_error = None;
-    }
-
-    /// Tell the worker which band the radio is on. Clears stale spots from the
-    /// previous band when it changes.
-    pub fn set_band(&mut self, band: Option<String>) {
-        if self.active.is_none() {
-            return;
-        }
-        let band = band.filter(|b| !b.is_empty());
-        if self.requested_band == band {
-            return;
-        }
-        self.requested_band = band.clone();
-        self.spots.clear();
-        self.spots_band.clear();
-        self.last_update = None;
-        self.last_error = None;
-        if let Some(shared) = &self.shared {
-            let (lock, cv) = &**shared;
-            if let Ok(mut state) = lock.lock() {
-                if state.band != band {
-                    state.band = band;
-                    cv.notify_all();
-                }
-            }
-        }
     }
 
     /// Drain worker results into the UI state.
     pub fn drain(&mut self) {
         while let Ok(event) = self.rx.try_recv() {
             match event {
-                DxEvent::Spots {
-                    generation,
-                    band,
-                    spots,
-                } if generation == self.generation => {
-                    if self.requested_band.as_deref() != Some(band.as_str()) {
-                        continue;
-                    }
+                DxEvent::Spots { generation, spots } if generation == self.generation => {
                     let now = unix_now();
                     let max_age_secs = self
                         .active
@@ -227,18 +168,10 @@ impl DxClusterController {
                         });
                     }
                     self.spots = spots;
-                    self.spots_band = band;
                     self.last_update = Some(Instant::now());
                     self.last_error = None;
                 }
-                DxEvent::Error {
-                    generation,
-                    band,
-                    error,
-                } if generation == self.generation => {
-                    if self.requested_band.as_deref() != Some(band.as_str()) {
-                        continue;
-                    }
+                DxEvent::Error { generation, error } if generation == self.generation => {
                     self.last_error = Some(error);
                 }
                 _ => {}
@@ -262,66 +195,53 @@ impl Drop for DxClusterController {
 fn poll_loop(
     client: DxCacheClient,
     config: DxClusterConfig,
-    shared: Arc<(Mutex<Shared>, Condvar)>,
+    wake: Arc<(Mutex<()>, Condvar)>,
     stop: Arc<AtomicBool>,
     tx: Sender<DxEvent>,
     generation: u64,
     ctx: egui::Context,
 ) {
     let interval = config.poll_interval();
-    let mut last_fetch: Option<Instant> = None;
-    let mut fetched_band: Option<String> = None;
 
     loop {
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        let band = match shared.0.lock() {
-            Ok(state) => state.band.clone(),
-            Err(_) => break,
-        };
-        let Some(band) = band else {
-            wait(&shared, &stop, WAKE_SLICE);
-            continue;
-        };
 
-        let now = Instant::now();
-        let due = fetched_band.as_deref() != Some(band.as_str())
-            || last_fetch.is_none_or(|at| now.duration_since(at) >= interval);
-        if !due {
-            wait(&shared, &stop, WAKE_SLICE);
-            continue;
-        }
-
-        let result = client.fetch_spots(&band);
+        // Fetch every cached spot (all bands); the UI applies band/region/mode
+        // filters locally, just like Wavelog's own DX cluster bandmap.
+        let result = client.fetch_spots("");
         if stop.load(Ordering::Relaxed) {
             break;
         }
         let event = match result {
-            Ok(spots) => DxEvent::Spots {
-                generation,
-                band: band.clone(),
-                spots,
-            },
+            Ok(spots) => DxEvent::Spots { generation, spots },
             Err(error) => DxEvent::Error {
                 generation,
-                band: band.clone(),
                 error: error.to_string(),
             },
         };
         let _ = tx.send(event);
         ctx.request_repaint();
-        last_fetch = Some(Instant::now());
-        fetched_band = Some(band);
+
+        let deadline = Instant::now() + interval;
+        while !stop.load(Ordering::Relaxed) {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remaining = (deadline - now).min(WAKE_SLICE);
+            wait(&wake, &stop, remaining);
+        }
     }
 }
 
-fn wait(shared: &Arc<(Mutex<Shared>, Condvar)>, stop: &AtomicBool, timeout: Duration) {
+fn wait(wake: &Arc<(Mutex<()>, Condvar)>, stop: &AtomicBool, timeout: Duration) {
     if stop.load(Ordering::Relaxed) {
         return;
     }
-    if let Ok(guard) = shared.0.lock() {
-        let _ = shared.1.wait_timeout(guard, timeout);
+    if let Ok(guard) = wake.0.lock() {
+        let _ = wake.1.wait_timeout(guard, timeout);
     }
 }
 

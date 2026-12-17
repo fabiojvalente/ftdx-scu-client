@@ -53,6 +53,8 @@ pub struct DxSpot {
     pub entity: String,
     /// Continent code of the spotted station.
     pub continent: String,
+    /// Continent code of the spotting station.
+    pub spotter_continent: String,
     /// Flag emoji of the spotted station, when provided.
     pub flag: String,
     /// DXCC id of the spotted station, when provided.
@@ -244,6 +246,7 @@ fn spot_from_value(value: &Value) -> Option<DxSpot> {
     }
 
     let dxcc_spotted = value.get("dxcc_spotted").filter(|v| v.is_object());
+    let dxcc_spotter = value.get("dxcc_spotter").filter(|v| v.is_object());
     let add = value.get("add").filter(|v| v.is_object());
 
     let nested_str = |obj: Option<&Value>, key: &str| -> String {
@@ -281,6 +284,14 @@ fn spot_from_value(value: &Value) -> Option<DxSpot> {
             primary
         }
     };
+    let spotter_continent = {
+        let primary = nested_str(dxcc_spotter, "cont");
+        if primary.is_empty() {
+            nested_str(add, "decont")
+        } else {
+            primary
+        }
+    };
     let is_contest = dxcc_spotted
         .and_then(|o| o.get("isContest"))
         .and_then(Value::as_bool)
@@ -301,6 +312,7 @@ fn spot_from_value(value: &Value) -> Option<DxSpot> {
             .and_then(parse_iso8601_utc),
         entity,
         continent,
+        spotter_continent,
         flag: nested_str(dxcc_spotted, "flag"),
         dxcc_id,
         pota_ref: nested_str(dxcc_spotted, "pota_ref"),
@@ -512,6 +524,7 @@ mod tests {
                 "band": "20m",
                 "mode": "digi",
                 "submode": "FT8",
+                "dxcc_spotter": {"cont": "EU"},
                 "dxcc_spotted": {
                     "cont": "EU",
                     "entity": "Austria",
@@ -532,6 +545,7 @@ mod tests {
         assert_eq!(spot.frequency_hz, 14_075_800);
         assert_eq!(spot.entity, "Austria");
         assert_eq!(spot.continent, "EU");
+        assert_eq!(spot.spotter_continent, "EU");
         assert_eq!(spot.dxcc_id, "206");
         assert_eq!(spot.pota_ref, "OE-0001");
         assert_eq!(spot.submode, "FT8");
@@ -557,6 +571,7 @@ mod tests {
         assert_eq!(spot.frequency_hz, 14_027_000);
         assert_eq!(spot.entity, "SWITZERLAND");
         assert_eq!(spot.continent, "EU");
+        assert_eq!(spot.spotter_continent, "EU");
         assert!(spot.when_unix.is_some());
     }
 
@@ -642,6 +657,7 @@ mod tests {
             when_unix: Some(100),
             entity: String::new(),
             continent: String::new(),
+            spotter_continent: String::new(),
             flag: String::new(),
             dxcc_id: String::new(),
             pota_ref: String::new(),

@@ -50,6 +50,10 @@ use crate::widgets::{Icon, IconButton};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::cat_server::CatServerState;
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "dx_table.rs"]
+mod dx_table;
+
 /// Messages from the background session engine to the UI.
 enum EngineMsg {
     Handle(ScuHandle),
@@ -740,6 +744,15 @@ pub struct ScuApp {
     /// Embedded country flag atlas for DX spot callsign labels.
     #[cfg(not(target_arch = "wasm32"))]
     flags: crate::flags::FlagAtlas,
+    /// DX cluster table filters and sort order.
+    #[cfg(not(target_arch = "wasm32"))]
+    dx_region_filter: dx_table::DxRegionFilter,
+    #[cfg(not(target_arch = "wasm32"))]
+    dx_mode_filter: dx_table::DxModeFilter,
+    #[cfg(not(target_arch = "wasm32"))]
+    dx_band_filter: Option<String>,
+    #[cfg(not(target_arch = "wasm32"))]
+    dx_sort: dx_table::DxSort,
     /// Last observed external-PTT state, to detect rigctld key-ups.
     #[cfg(not(target_arch = "wasm32"))]
     external_ptt_seen: bool,
@@ -915,6 +928,14 @@ impl ScuApp {
             dx_cluster_initialized: false,
             #[cfg(not(target_arch = "wasm32"))]
             flags: crate::flags::FlagAtlas::new(&cc.egui_ctx),
+            #[cfg(not(target_arch = "wasm32"))]
+            dx_region_filter: dx_table::DxRegionFilter::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            dx_mode_filter: dx_table::DxModeFilter::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            dx_band_filter: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            dx_sort: dx_table::DxSort::default(),
             #[cfg(not(target_arch = "wasm32"))]
             external_ptt_seen: false,
             #[cfg(not(target_arch = "wasm32"))]
@@ -3175,6 +3196,36 @@ impl ScuApp {
                     ui.separator();
                     ui.menu_button("Layouts", |ui| self.layouts_menu(ui));
                     ui.menu_button("Panels", |ui| self.panels_menu(ui));
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let popped = self.is_popped(Pane::DxCluster);
+                        let label = if popped {
+                            "DX Cluster (floating)"
+                        } else {
+                            "DX Cluster"
+                        };
+                        let tip = if popped {
+                            "Focus the floating DX Cluster window"
+                        } else {
+                            "Open the DX Cluster table in its own window (popped out)"
+                        };
+                        if ui
+                            .add(egui::Button::new(egui::RichText::new(label).small()))
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
+                            if popped {
+                                let viewport_id =
+                                    egui::ViewportId::from_hash_of(("scu-popout", Pane::DxCluster));
+                                ui.ctx().send_viewport_cmd_to(
+                                    viewport_id,
+                                    egui::ViewportCommand::Focus,
+                                );
+                            } else {
+                                self.request_popout(Pane::DxCluster);
+                            }
+                        }
+                    }
                     ui.menu_button(
                         format!("Theme: {}", self.settings.theme_kind.label()),
                         |ui| self.theme_menu(ui),
@@ -4087,6 +4138,12 @@ impl ScuApp {
         });
     }
 
+    /// DX cluster table view (native only).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn pane_dx_cluster(&mut self, ui: &mut egui::Ui) {
+        dx_table::ui(self, ui);
+    }
+
     /// Standalone spectrum pane, kept for custom layouts.
     fn pane_spectrum(&mut self, ui: &mut egui::Ui) {
         let size = ui.available_size();
@@ -4261,7 +4318,12 @@ impl ScuApp {
     pub(crate) fn render_pane(&mut self, pane: Pane, ui: &mut egui::Ui, _theme: theme::Theme) {
         let scrolls = !matches!(
             pane,
-            Pane::Panadapter | Pane::Spectrum | Pane::Waterfall | Pane::VfoA | Pane::VfoB
+            Pane::Panadapter
+                | Pane::Spectrum
+                | Pane::Waterfall
+                | Pane::VfoA
+                | Pane::VfoB
+                | Pane::DxCluster
         );
         if scrolls {
             egui::ScrollArea::vertical()
@@ -4287,6 +4349,12 @@ impl ScuApp {
             Pane::Receiver => self.pane_receiver(ui),
             Pane::Meters => self.pane_meters(ui),
             Pane::Scope => self.pane_scope(ui),
+            Pane::DxCluster => {
+                #[cfg(not(target_arch = "wasm32"))]
+                self.pane_dx_cluster(ui);
+                #[cfg(target_arch = "wasm32")]
+                ui.label("Not available in the browser build.");
+            }
             Pane::Audio => self.pane_audio(ui),
             Pane::CatConsole => self.pane_cat_console(ui),
             Pane::CatServer => {
@@ -6118,11 +6186,12 @@ impl ScuApp {
             }
 
             ui.add_space(10.0);
-            theme::section(ui, "DX cluster overlay");
+            theme::section(ui, "DX cluster overlay & table");
             ui.label(
                 egui::RichText::new(
-                    "Show recent DX spots from Wavelog's DX cluster cache on the spectrum \
-                     and waterfall. Click a marker to tune to the spotted frequency.",
+                    "Poll recent DX spots from Wavelog's DX cluster cache for the panadapter \
+                     overlay and the DX Cluster table pane. Click a marker or table row to \
+                     tune to the spotted frequency.",
                 )
                 .small()
                 .color(theme::text_faint()),
@@ -6131,7 +6200,7 @@ impl ScuApp {
             let mut dx_dirty = false;
             let mut dx_enabled = self.settings.dx_overlay_enabled;
             if ui
-                .checkbox(&mut dx_enabled, "Show DX cluster spots on panadapter")
+                .checkbox(&mut dx_enabled, "Enable DX cluster overlay and table feed")
                 .changed()
             {
                 self.settings.dx_overlay_enabled = dx_enabled;
@@ -6218,14 +6287,8 @@ impl ScuApp {
                 );
             }
             if let Some(config) = self.dx_cluster.active() {
-                let band = self.dx_cluster.requested_band();
                 let count = self.dx_cluster.spots().len();
-                let status = match band {
-                    Some(band) => {
-                        format!("Polling {} · {band} · {count} spot(s)", config.cache_url)
-                    }
-                    None => format!("Polling {} · waiting for VFO", config.cache_url),
-                };
+                let status = format!("Polling {} · {count} spot(s)", config.cache_url);
                 ui.label(egui::RichText::new(status).small().color(theme::rx_green()));
                 if let Some(at) = self.dx_cluster.last_update {
                     let secs = at.elapsed().as_secs();
@@ -6343,8 +6406,6 @@ impl ScuApp {
                 self.dx_cluster.apply(Some(config), ctx);
             }
         }
-        let band = scu_cat::band_for_hz(self.active_frequency()).map(|band| band.name.to_string());
-        self.dx_cluster.set_band(band);
         self.dx_cluster.drain();
     }
 
@@ -6472,30 +6533,18 @@ impl ScuApp {
                 "DX cluster poller is not running".to_string(),
             );
         }
-        let band = self
-            .dx_cluster
-            .requested_band()
-            .unwrap_or_default()
-            .to_string();
         if self.dx_cluster.last_update.is_some() {
             let count = self.dx_cluster.spots().len();
-            let tip = if band.is_empty() {
-                format!("{count} cached DX spot(s) in the visible band")
-            } else {
-                format!("{count} DX spot(s) on {band}")
-            };
-            (theme::rx_green(), "DX", tip)
-        } else if band.is_empty() {
             (
-                theme::text_dim(),
-                "DX …",
-                "Waiting for a VFO frequency to pick a DX band".to_string(),
+                theme::rx_green(),
+                "DX",
+                format!("{count} cached DX spot(s)"),
             )
         } else {
             (
                 theme::warn_amber(),
                 "DX …",
-                format!("Fetching spots for {band}…"),
+                "Fetching DX cluster spots…".to_string(),
             )
         }
     }
@@ -7154,10 +7203,17 @@ impl ScuApp {
         let popped = self.layouts.popped.clone();
         for pane in popped {
             let viewport_id = egui::ViewportId::from_hash_of(("scu-popout", pane));
+            // The DX Cluster table has twelve columns; give its window enough
+            // room on open that every column is visible without scrolling.
+            let (initial_size, min_size) = if pane == Pane::DxCluster {
+                ([980.0, 560.0], [700.0, 300.0])
+            } else {
+                ([420.0, 360.0], [260.0, 180.0])
+            };
             let builder = egui::ViewportBuilder::default()
                 .with_title(format!("SCU-LAN10 \u{2014} {}", pane.title()))
-                .with_inner_size([420.0, 360.0])
-                .with_min_inner_size([260.0, 180.0]);
+                .with_inner_size(initial_size)
+                .with_min_inner_size(min_size);
             let theme = self.theme;
             let mut dock = false;
             let mut close_requested = false;
@@ -7192,8 +7248,17 @@ impl ScuApp {
                     self.render_pane(pane, ui, theme);
                 });
             });
-            if dock || close_requested {
+            if dock {
                 self.dock_pane(pane);
+            } else if close_requested {
+                if pane == Pane::DxCluster {
+                    // Closing the floating DX Cluster window should just close
+                    // it, not re-dock it into the main window. Leave the pane
+                    // hidden so the toolbar button / Panels menu can reopen it.
+                    self.set_pane_shown(pane, false);
+                } else {
+                    self.dock_pane(pane);
+                }
             }
         }
     }
