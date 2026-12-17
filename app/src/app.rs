@@ -227,6 +227,9 @@ pub struct AppSettings {
     /// Show callsign labels above DX spot markers.
     #[serde(default = "default_true")]
     pub dx_show_labels: bool,
+    /// Last inner size of the popped-out DX Cluster window.
+    #[serde(default)]
+    pub dx_popout_size: Option<[f32; 2]>,
     /// System-wide PTT/MOX shortcut, in canonical `global-hotkey` form
     /// (`"alt+KeyP"`, `"F13"`, ...). `None` disables it.
     #[serde(default)]
@@ -301,6 +304,7 @@ impl Default for AppSettings {
             dx_max_age_minutes: default_dx_max_age_minutes(),
             dx_poll_secs: default_dx_poll_secs(),
             dx_show_labels: true,
+            dx_popout_size: None,
             ptt_hotkey: None,
             auto_connect: false,
             voice_tx_gain: default_mic_capture_gain(),
@@ -7012,6 +7016,8 @@ impl eframe::App for ScuApp {
         self.stop_tx();
         self.wavelog.stop();
         self.dx_cluster.stop();
+        // Persist the latest DX Cluster popout size if it was still open.
+        save_settings(&self.settings);
     }
 }
 
@@ -7204,9 +7210,15 @@ impl ScuApp {
         for pane in popped {
             let viewport_id = egui::ViewportId::from_hash_of(("scu-popout", pane));
             // The DX Cluster table has twelve columns; give its window enough
-            // room on open that every column is visible without scrolling.
+            // room on open that every column is visible without scrolling,
+            // reusing the size this window was last closed at.
             let (initial_size, min_size) = if pane == Pane::DxCluster {
-                ([980.0, 560.0], [700.0, 300.0])
+                let size = self
+                    .settings
+                    .dx_popout_size
+                    .map(|[w, h]| [w.max(700.0), h.max(300.0)])
+                    .unwrap_or([980.0, 560.0]);
+                (size, [700.0, 300.0])
             } else {
                 ([420.0, 360.0], [260.0, 180.0])
             };
@@ -7217,7 +7229,14 @@ impl ScuApp {
             let theme = self.theme;
             let mut dock = false;
             let mut close_requested = false;
+            let mut viewport_size: Option<[f32; 2]> = None;
             ctx.show_viewport_immediate(viewport_id, builder, |ui, _class| {
+                if pane == Pane::DxCluster {
+                    viewport_size = ui
+                        .ctx()
+                        .input(|i| i.viewport().inner_rect)
+                        .map(|rect| [rect.width(), rect.height()]);
+                }
                 if ui.ctx().input(|i| i.viewport().close_requested()) {
                     close_requested = true;
                 }
@@ -7248,14 +7267,29 @@ impl ScuApp {
                     self.render_pane(pane, ui, theme);
                 });
             });
+            if pane == Pane::DxCluster {
+                if let Some([width, height]) = viewport_size {
+                    let rounded = [width.round(), height.round()];
+                    if rounded[0] > 0.0
+                        && rounded[1] > 0.0
+                        && self.settings.dx_popout_size != Some(rounded)
+                    {
+                        self.settings.dx_popout_size = Some(rounded);
+                    }
+                }
+            }
             if dock {
                 self.dock_pane(pane);
+                if pane == Pane::DxCluster {
+                    save_settings(&self.settings);
+                }
             } else if close_requested {
                 if pane == Pane::DxCluster {
                     // Closing the floating DX Cluster window should just close
                     // it, not re-dock it into the main window. Leave the pane
                     // hidden so the toolbar button / Panels menu can reopen it.
                     self.set_pane_shown(pane, false);
+                    save_settings(&self.settings);
                 } else {
                     self.dock_pane(pane);
                 }
