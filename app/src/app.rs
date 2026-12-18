@@ -53,6 +53,9 @@ use crate::cat_server::CatServerState;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "dx_table.rs"]
 mod dx_table;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "swl_table.rs"]
+mod swl_table;
 
 /// Messages from the background session engine to the UI.
 enum EngineMsg {
@@ -233,6 +236,19 @@ pub struct AppSettings {
     /// UI scale for the popped-out DX Cluster window (1.0 = 100%).
     #[serde(default = "default_dx_popout_scale")]
     pub dx_popout_scale: f32,
+    /// URL template of the EiBi shortwave schedule CSV (`{season}` expands to
+    /// the current broadcast season code, e.g. `b26`).
+    #[serde(default = "default_swl_schedule_url")]
+    pub swl_schedule_url: String,
+    /// How often to refresh the shortwave schedule, in minutes.
+    #[serde(default = "default_swl_refresh_minutes")]
+    pub swl_refresh_minutes: u32,
+    /// Last inner size of the popped-out SWL window.
+    #[serde(default)]
+    pub swl_popout_size: Option<[f32; 2]>,
+    /// UI scale for the popped-out SWL window (1.0 = 100%).
+    #[serde(default = "default_swl_popout_scale")]
+    pub swl_popout_scale: f32,
     /// System-wide PTT/MOX shortcut, in canonical `global-hotkey` form
     /// (`"alt+KeyP"`, `"F13"`, ...). `None` disables it.
     #[serde(default)]
@@ -309,6 +325,10 @@ impl Default for AppSettings {
             dx_show_labels: true,
             dx_popout_size: None,
             dx_popout_scale: default_dx_popout_scale(),
+            swl_schedule_url: default_swl_schedule_url(),
+            swl_refresh_minutes: default_swl_refresh_minutes(),
+            swl_popout_size: None,
+            swl_popout_scale: default_swl_popout_scale(),
             ptt_hotkey: None,
             auto_connect: false,
             voice_tx_gain: default_mic_capture_gain(),
@@ -363,6 +383,18 @@ fn default_dx_poll_secs() -> u32 {
 }
 
 fn default_dx_popout_scale() -> f32 {
+    1.0
+}
+
+fn default_swl_schedule_url() -> String {
+    "http://www.eibispace.de/dx/sked-{season}.csv".into()
+}
+
+fn default_swl_refresh_minutes() -> u32 {
+    360
+}
+
+fn default_swl_popout_scale() -> f32 {
     1.0
 }
 
@@ -514,6 +546,7 @@ enum SettingsTab {
     Meters,
     Antenna,
     Wavelog,
+    Shortwave,
     Keys,
     Panes,
     Logging,
@@ -521,12 +554,13 @@ enum SettingsTab {
 }
 
 impl SettingsTab {
-    const ALL: [SettingsTab; 9] = [
+    const ALL: [SettingsTab; 10] = [
         SettingsTab::Appearance,
         SettingsTab::Connection,
         SettingsTab::Meters,
         SettingsTab::Antenna,
         SettingsTab::Wavelog,
+        SettingsTab::Shortwave,
         SettingsTab::Keys,
         SettingsTab::Panes,
         SettingsTab::Logging,
@@ -540,6 +574,7 @@ impl SettingsTab {
             SettingsTab::Meters => "Meters",
             SettingsTab::Antenna => "Antenna",
             SettingsTab::Wavelog => "Wavelog",
+            SettingsTab::Shortwave => "Shortwave",
             SettingsTab::Keys => "Keys",
             SettingsTab::Panes => "Panes",
             SettingsTab::Logging => "Logging",
@@ -757,6 +792,24 @@ pub struct ScuApp {
     /// One-shot startup initialisation of the DX cluster poller.
     #[cfg(not(target_arch = "wasm32"))]
     dx_cluster_initialized: bool,
+    /// Native shortwave schedule poller and SWL table state.
+    #[cfg(not(target_arch = "wasm32"))]
+    swl: crate::swl_link::SwlController,
+    /// SWL settings were edited but not applied yet.
+    #[cfg(not(target_arch = "wasm32"))]
+    swl_apply_pending: bool,
+    /// Lazy initialisation of the SWL schedule poller when the pane opens.
+    #[cfg(not(target_arch = "wasm32"))]
+    swl_initialized: bool,
+    /// SWL table filters and sort order.
+    #[cfg(not(target_arch = "wasm32"))]
+    swl_band_filter: Option<String>,
+    #[cfg(not(target_arch = "wasm32"))]
+    swl_language_filter: Option<String>,
+    #[cfg(not(target_arch = "wasm32"))]
+    swl_search: String,
+    #[cfg(not(target_arch = "wasm32"))]
+    swl_sort: swl_table::SwlSort,
     /// Embedded country flag atlas for DX spot callsign labels.
     #[cfg(not(target_arch = "wasm32"))]
     flags: crate::flags::FlagAtlas,
@@ -942,6 +995,20 @@ impl ScuApp {
             dx_cluster_apply_pending: false,
             #[cfg(not(target_arch = "wasm32"))]
             dx_cluster_initialized: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            swl: crate::swl_link::SwlController::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            swl_apply_pending: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            swl_initialized: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            swl_band_filter: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            swl_language_filter: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            swl_search: String::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            swl_sort: swl_table::SwlSort::default(),
             #[cfg(not(target_arch = "wasm32"))]
             flags: crate::flags::FlagAtlas::new(&cc.egui_ctx),
             #[cfg(not(target_arch = "wasm32"))]
@@ -3246,6 +3313,29 @@ impl ScuApp {
                                 self.request_popout(Pane::DxCluster);
                             }
                         }
+                        let popped = self.is_popped(Pane::Swl);
+                        let label = if popped { "SWL (floating)" } else { "SWL" };
+                        let tip = if popped {
+                            "Focus the floating SWL window"
+                        } else {
+                            "Open the shortwave broadcast table in its own window"
+                        };
+                        if ui
+                            .add(egui::Button::new(egui::RichText::new(label).small()))
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
+                            if popped {
+                                let viewport_id =
+                                    egui::ViewportId::from_hash_of(("scu-popout", Pane::Swl));
+                                ui.ctx().send_viewport_cmd_to(
+                                    viewport_id,
+                                    egui::ViewportCommand::Focus,
+                                );
+                            } else {
+                                self.request_popout(Pane::Swl);
+                            }
+                        }
                     }
                     ui.menu_button(
                         format!("Theme: {}", self.settings.theme_kind.label()),
@@ -4165,6 +4255,12 @@ impl ScuApp {
         dx_table::ui(self, ui, 1.0);
     }
 
+    /// Shortwave broadcast table view (native only).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn pane_swl(&mut self, ui: &mut egui::Ui) {
+        swl_table::ui(self, ui, 1.0);
+    }
+
     /// Standalone spectrum pane, kept for custom layouts.
     fn pane_spectrum(&mut self, ui: &mut egui::Ui) {
         let size = ui.available_size();
@@ -4345,6 +4441,7 @@ impl ScuApp {
                 | Pane::VfoA
                 | Pane::VfoB
                 | Pane::DxCluster
+                | Pane::Swl
         );
         if scrolls {
             egui::ScrollArea::vertical()
@@ -4373,6 +4470,12 @@ impl ScuApp {
             Pane::DxCluster => {
                 #[cfg(not(target_arch = "wasm32"))]
                 self.pane_dx_cluster(ui);
+                #[cfg(target_arch = "wasm32")]
+                ui.label("Not available in the browser build.");
+            }
+            Pane::Swl => {
+                #[cfg(not(target_arch = "wasm32"))]
+                self.pane_swl(ui);
                 #[cfg(target_arch = "wasm32")]
                 ui.label("Not available in the browser build.");
             }
@@ -5735,6 +5838,7 @@ impl ScuApp {
                         SettingsTab::Meters => self.settings_meters(ui),
                         SettingsTab::Antenna => self.settings_antenna(ui),
                         SettingsTab::Wavelog => self.settings_wavelog(ui),
+                        SettingsTab::Shortwave => self.settings_swl(ui),
                         SettingsTab::Keys => self.settings_keys(ui),
                         SettingsTab::Panes => self.settings_panes(ui),
                         SettingsTab::Logging => self.settings_logging(ui),
@@ -6351,6 +6455,142 @@ impl ScuApp {
         }
     }
 
+    /// Shortwave tab: EiBi schedule source, refresh interval and status.
+    fn settings_swl(&mut self, ui: &mut egui::Ui) {
+        theme::section(ui, "Shortwave (SWL) schedule");
+        ui.label(
+            egui::RichText::new(
+                "Show broadcast stations on air right now from the free EiBi shortwave \
+                 schedule. Open the SWL window from the top bar; click a row to tune \
+                 the radio to that station in AM mode.",
+            )
+            .small()
+            .color(theme::text_faint()),
+        );
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            ui.label(
+                egui::RichText::new("Shortwave schedules are not available in the browser build.")
+                    .color(theme::text_dim()),
+            );
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let ctx = ui.ctx().clone();
+            let mut dirty = false;
+            egui::Grid::new("swl-schedule")
+                .num_columns(2)
+                .spacing([10.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Schedule URL");
+                    dirty |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.settings.swl_schedule_url)
+                                .desired_width(230.0)
+                                .hint_text("http://www.eibispace.de/dx/sked-{season}.csv"),
+                        )
+                        .changed();
+                    ui.end_row();
+
+                    ui.label("Refresh every");
+                    ui.horizontal(|ui| {
+                        dirty |= ui
+                            .add(
+                                egui::DragValue::new(&mut self.settings.swl_refresh_minutes)
+                                    .range(1..=1440)
+                                    .speed(1.0),
+                            )
+                            .changed();
+                        ui.label("min");
+                    });
+                    ui.end_row();
+                });
+            ui.label(
+                egui::RichText::new(
+                    "{season} is replaced with the current EiBi season code (e.g. b26) on \
+                     each fetch, so the URL keeps working across season changes.",
+                )
+                .small()
+                .color(theme::text_faint()),
+            );
+            if dirty {
+                self.swl_apply_pending = true;
+                save_settings(&self.settings);
+            }
+            ui.horizontal(|ui| {
+                let label = if self.swl_apply_pending {
+                    "Apply SWL changes"
+                } else {
+                    "Apply SWL"
+                };
+                if ui.button(label).clicked() {
+                    self.apply_swl_settings(&ctx);
+                }
+            });
+            if self.swl_apply_pending {
+                ui.label(
+                    egui::RichText::new(
+                        "Changes are saved but not active until you click Apply SWL.",
+                    )
+                    .small()
+                    .color(theme::warn_amber()),
+                );
+            }
+
+            theme::section(ui, "Status");
+            if let Some(config) = self.swl.active() {
+                let count = self.swl.stations().len();
+                let season = self
+                    .swl
+                    .season()
+                    .map(|season| format!(" · EiBi {}", season.to_uppercase()))
+                    .unwrap_or_default();
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Fetching {} · {count} schedule entries{season}",
+                        config.schedule_url
+                    ))
+                    .small()
+                    .color(theme::rx_green()),
+                );
+                if let Some(at) = self.swl.last_update {
+                    let secs = at.elapsed().as_secs();
+                    let when = if secs < 2 {
+                        "just now".to_string()
+                    } else if secs < 60 {
+                        format!("{secs}s ago")
+                    } else {
+                        format!("{}m ago", secs / 60)
+                    };
+                    ui.label(
+                        egui::RichText::new(format!("Last schedule fetch: {when}"))
+                            .small()
+                            .color(theme::text_dim()),
+                    );
+                } else if self.swl.last_error.is_none() {
+                    ui.label(
+                        egui::RichText::new("Waiting for first schedule fetch…")
+                            .small()
+                            .color(theme::text_dim()),
+                    );
+                }
+            } else {
+                ui.label(
+                    egui::RichText::new(
+                        "Starts when the SWL window is opened (or click Apply SWL to start now).",
+                    )
+                    .small()
+                    .color(theme::text_dim()),
+                );
+            }
+            if let Some(error) = &self.swl.last_error {
+                ui.label(egui::RichText::new(error).small().color(theme::tx_red()));
+            }
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn wavelog_config_from_settings(&self) -> crate::wavelog_link::WavelogLinkConfig {
         crate::wavelog_link::WavelogLinkConfig {
@@ -6428,6 +6668,42 @@ impl ScuApp {
             }
         }
         self.dx_cluster.drain();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn swl_config_from_settings(&self) -> crate::swl_link::SwlConfig {
+        crate::swl_link::SwlConfig {
+            schedule_url: self.settings.swl_schedule_url.clone(),
+            refresh_minutes: self.settings.swl_refresh_minutes,
+        }
+    }
+
+    /// Whether the SWL table pane is currently open (docked or floating).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn swl_pane_visible(&self) -> bool {
+        self.is_popped(Pane::Swl) || layout::pane_open(&self.layouts.draft, Pane::Swl)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn apply_swl_settings(&mut self, ctx: &egui::Context) {
+        save_settings(&self.settings);
+        self.swl_apply_pending = false;
+        self.swl_initialized = true;
+        let config = self.swl_config_from_settings();
+        self.swl.apply(Some(config), ctx);
+    }
+
+    /// Start (lazily) and poll the shortwave schedule worker, draining results.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn poll_swl(&mut self, ctx: &egui::Context) {
+        if !self.swl_initialized && self.swl_pane_visible() {
+            self.swl_initialized = true;
+            let config = self.swl_config_from_settings();
+            self.swl.apply(Some(config), ctx);
+        }
+        if self.swl_initialized {
+            self.swl.drain();
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -6932,6 +7208,23 @@ impl ScuApp {
         ));
     }
 
+    /// Tune to a shortwave broadcast station and put the active VFO in AM.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn tune_to_swl(&mut self, hz: u64, station: &str) {
+        if hz == 0 {
+            return;
+        }
+        let snapped = snap_hz(hz as f64, 10);
+        if snapped != self.active_frequency() {
+            self.tune_to_hz(hz as f64, false);
+        }
+        self.set_mode_for(self.rx_sub, Mode::Am);
+        self.show_notice(format!(
+            "SWL {station} → {} · AM",
+            scu_cat::format_hz(snapped)
+        ));
+    }
+
     fn tune_to_hz(&mut self, hz: f64, snap_khz: bool) {
         if hz <= 0.0 {
             return;
@@ -6974,6 +7267,8 @@ impl eframe::App for ScuApp {
         self.poll_wavelog(ctx);
         #[cfg(not(target_arch = "wasm32"))]
         self.poll_dx_cluster(ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.poll_swl(ctx);
         #[cfg(not(target_arch = "wasm32"))]
         self.reconcile_external_ptt();
         #[cfg(not(target_arch = "wasm32"))]
@@ -7053,7 +7348,8 @@ impl eframe::App for ScuApp {
         self.stop_tx();
         self.wavelog.stop();
         self.dx_cluster.stop();
-        // Persist the latest DX Cluster popout size if it was still open.
+        self.swl.stop();
+        // Persist the latest DX Cluster / SWL popout size if it was still open.
         save_settings(&self.settings);
     }
 }
@@ -7246,18 +7542,27 @@ impl ScuApp {
         let popped = self.layouts.popped.clone();
         for pane in popped {
             let viewport_id = egui::ViewportId::from_hash_of(("scu-popout", pane));
-            // The DX Cluster table has twelve columns; give its window enough
-            // room on open that every column is visible without scrolling,
-            // reusing the size this window was last closed at.
-            let (initial_size, min_size) = if pane == Pane::DxCluster {
-                let size = self
-                    .settings
-                    .dx_popout_size
-                    .map(|[w, h]| [w.max(700.0), h.max(300.0)])
-                    .unwrap_or([980.0, 560.0]);
-                (size, [700.0, 300.0])
-            } else {
-                ([420.0, 360.0], [260.0, 180.0])
+            // The DX Cluster and SWL tables have many columns; give their
+            // windows enough room on open that every column is visible without
+            // scrolling, reusing the size each window was last closed at.
+            let (initial_size, min_size) = match pane {
+                Pane::DxCluster => {
+                    let size = self
+                        .settings
+                        .dx_popout_size
+                        .map(|[w, h]| [w.max(700.0), h.max(300.0)])
+                        .unwrap_or([980.0, 560.0]);
+                    (size, [700.0, 300.0])
+                }
+                Pane::Swl => {
+                    let size = self
+                        .settings
+                        .swl_popout_size
+                        .map(|[w, h]| [w.max(700.0), h.max(300.0)])
+                        .unwrap_or([980.0, 560.0]);
+                    (size, [700.0, 300.0])
+                }
+                _ => ([420.0, 360.0], [260.0, 180.0]),
             };
             let builder = egui::ViewportBuilder::default()
                 .with_title(format!("SCU-LAN10 \u{2014} {}", pane.title()))
@@ -7268,13 +7573,15 @@ impl ScuApp {
             let mut close_requested = false;
             let mut viewport_size: Option<[f32; 2]> = None;
             #[cfg(not(target_arch = "wasm32"))]
-            let mut popout_scale = if pane == Pane::DxCluster {
-                self.settings.dx_popout_scale.clamp(0.5, 2.5)
-            } else {
-                1.0
-            };
+            let mut popout_scale = match pane {
+                Pane::DxCluster => self.settings.dx_popout_scale,
+                Pane::Swl => self.settings.swl_popout_scale,
+                _ => 1.0,
+            }
+            .clamp(0.5, 2.5);
+            let table_popout = matches!(pane, Pane::DxCluster | Pane::Swl);
             ctx.show_viewport_immediate(viewport_id, builder, |ui, _class| {
-                if pane == Pane::DxCluster {
+                if table_popout {
                     viewport_size = ui
                         .ctx()
                         .input(|i| i.viewport().inner_rect)
@@ -7304,14 +7611,19 @@ impl ScuApp {
                                     }
                                     #[cfg(not(target_arch = "wasm32"))]
                                     {
-                                        if pane == Pane::DxCluster {
-                                            egui::ComboBox::from_id_salt(("dx-popout-scale", pane))
-                                                .selected_text(format!(
-                                                    "{}%",
-                                                    (popout_scale * 100.0).round() as i32
-                                                ))
-                                                .width(64.0)
-                                                .show_ui(ui, |ui| {
+                                        if table_popout {
+                                            egui::ComboBox::from_id_salt((
+                                                "table-popout-scale",
+                                                pane,
+                                            ))
+                                            .selected_text(format!(
+                                                "{}%",
+                                                (popout_scale * 100.0).round() as i32
+                                            ))
+                                            .width(64.0)
+                                            .show_ui(
+                                                ui,
+                                                |ui| {
                                                     for option in DX_POPOUT_SCALES {
                                                         ui.selectable_value(
                                                             &mut popout_scale,
@@ -7322,7 +7634,8 @@ impl ScuApp {
                                                             ),
                                                         );
                                                     }
-                                                });
+                                                },
+                                            );
                                             ui.label(
                                                 egui::RichText::new("Scale")
                                                     .small()
@@ -7342,36 +7655,61 @@ impl ScuApp {
                             dx_table::ui(self, ui, popout_scale);
                             return;
                         }
+                        if pane == Pane::Swl {
+                            apply_local_ui_scale(ui, popout_scale);
+                            swl_table::ui(self, ui, popout_scale);
+                            return;
+                        }
                     }
                     self.render_pane(pane, ui, theme);
                 });
             });
-            if pane == Pane::DxCluster {
+            if table_popout {
                 if let Some([width, height]) = viewport_size {
                     let rounded = [width.round(), height.round()];
-                    if rounded[0] > 0.0
-                        && rounded[1] > 0.0
-                        && self.settings.dx_popout_size != Some(rounded)
-                    {
-                        self.settings.dx_popout_size = Some(rounded);
+                    if rounded[0] > 0.0 && rounded[1] > 0.0 {
+                        if pane == Pane::DxCluster && self.settings.dx_popout_size != Some(rounded)
+                        {
+                            self.settings.dx_popout_size = Some(rounded);
+                        } else if pane == Pane::Swl
+                            && self.settings.swl_popout_size != Some(rounded)
+                        {
+                            self.settings.swl_popout_size = Some(rounded);
+                        }
                     }
                 }
                 #[cfg(not(target_arch = "wasm32"))]
-                if (self.settings.dx_popout_scale - popout_scale).abs() > 1e-4 {
-                    self.settings.dx_popout_scale = popout_scale;
-                    save_settings(&self.settings);
+                {
+                    let scale_changed = if pane == Pane::DxCluster {
+                        let changed = (self.settings.dx_popout_scale - popout_scale).abs() > 1e-4;
+                        if changed {
+                            self.settings.dx_popout_scale = popout_scale;
+                        }
+                        changed
+                    } else if pane == Pane::Swl {
+                        let changed = (self.settings.swl_popout_scale - popout_scale).abs() > 1e-4;
+                        if changed {
+                            self.settings.swl_popout_scale = popout_scale;
+                        }
+                        changed
+                    } else {
+                        false
+                    };
+                    if scale_changed {
+                        save_settings(&self.settings);
+                    }
                 }
             }
             if dock {
                 self.dock_pane(pane);
-                if pane == Pane::DxCluster {
+                if table_popout {
                     save_settings(&self.settings);
                 }
             } else if close_requested {
-                if pane == Pane::DxCluster {
-                    // Closing the floating DX Cluster window should just close
-                    // it, not re-dock it into the main window. Leave the pane
-                    // hidden so the toolbar button / Panels menu can reopen it.
+                if table_popout {
+                    // Closing a floating table window should just close it, not
+                    // re-dock it into the main window. Leave the pane hidden so
+                    // the toolbar button / Panels menu can reopen it.
                     self.set_pane_shown(pane, false);
                     save_settings(&self.settings);
                 } else {

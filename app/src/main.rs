@@ -16,6 +16,8 @@ mod logging;
 mod meter;
 mod paths;
 mod shortcuts;
+#[cfg(not(target_arch = "wasm32"))]
+mod swl_link;
 mod theme;
 #[cfg(not(target_arch = "wasm32"))]
 mod voicetx;

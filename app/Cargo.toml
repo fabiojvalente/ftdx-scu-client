@@ -28,6 +28,7 @@ tracing-subscriber.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "time", "net"] }
 scu-rigctld.workspace = true
 scu-wavelog.workspace = true
+scu-swl.workspace = true
 global-hotkey = "0.8"
 rfd = "0.15"
 png = "0.18"

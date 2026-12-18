@@ -9,11 +9,12 @@ members = [
     "crates/scu-bridge",
     "crates/scu-rigctld",
     "crates/scu-wavelog",
+    "crates/scu-swl",
     "app",
 ]
 
 [workspace.package]
-version = "0.8.0"
+version = "0.9.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/anomalyco/ftdx10-scu-client"
@@ -26,6 +27,7 @@ scu-audio = { path = "crates/scu-audio" }
 scu-client = { path = "crates/scu-client" }
 scu-rigctld = { path = "crates/scu-rigctld" }
 scu-wavelog = { path = "crates/scu-wavelog" }
+scu-swl = { path = "crates/scu-swl" }
 
 thiserror = "1"
 anyhow = "1"

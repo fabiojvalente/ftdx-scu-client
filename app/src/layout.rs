@@ -42,6 +42,7 @@ pub enum Pane {
     Meters,
     Scope,
     DxCluster,
+    Swl,
     Audio,
     CatConsole,
     CatServer,
@@ -57,7 +58,7 @@ pub enum Pane {
 
 impl Pane {
     /// Catalogue, in menu order.
-    pub const ALL: [Pane; 20] = [
+    pub const ALL: [Pane; 21] = [
         Pane::VfoA,
         Pane::VfoB,
         Pane::Operate,
@@ -72,6 +73,7 @@ impl Pane {
         Pane::Meters,
         Pane::Scope,
         Pane::DxCluster,
+        Pane::Swl,
         Pane::Audio,
         Pane::CatConsole,
         Pane::CatServer,
@@ -96,6 +98,7 @@ impl Pane {
             Pane::Meters => "Meters",
             Pane::Scope => "Scope",
             Pane::DxCluster => "DX Cluster",
+            Pane::Swl => "Shortwave",
             Pane::Audio => "Audio",
             Pane::CatConsole => "CAT Console",
             Pane::CatServer => "Radio Server (CAT)",
@@ -110,7 +113,12 @@ impl Pane {
     pub fn native_only(self) -> bool {
         matches!(
             self,
-            Pane::CatServer | Pane::Vox | Pane::Antenna | Pane::VoiceTx | Pane::DxCluster
+            Pane::CatServer
+                | Pane::Vox
+                | Pane::Antenna
+                | Pane::VoiceTx
+                | Pane::DxCluster
+                | Pane::Swl
         )
     }
 
@@ -176,7 +184,7 @@ pub fn default_tree() -> Tree<Pane> {
         &[(radio, 1.0), (dsp, 1.0), (io, 1.0)],
     );
 
-    let operate = tabs(&mut t, &[Pane::Operate, Pane::DxCluster]);
+    let operate = tabs(&mut t, &[Pane::Operate, Pane::DxCluster, Pane::Swl]);
     let vfo_a = tabs(&mut t, &[Pane::VfoA]);
     let vfo_b = tabs(&mut t, &[Pane::VfoB]);
     let vfo_row = linear(&mut t, LinearDir::Horizontal, &[(vfo_a, 1.0), (vfo_b, 1.0)]);

@@ -1,0 +1,10 @@
+[package]
+name = "scu-swl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "EiBi shortwave broadcast schedule client and on-air filter for the SCU-LAN10 client"
+
+[dependencies]
+thiserror.workspace = true
+ureq = "2"
