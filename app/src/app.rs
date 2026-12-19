@@ -265,6 +265,12 @@ pub struct AppSettings {
     /// Silence tail after the last voice-message packet (ms).
     #[serde(default = "default_voice_tail_ms")]
     pub voice_tx_tail_ms: u32,
+    /// Last main-window inner size, in UI points.
+    #[serde(default)]
+    pub window_size: Option<[f32; 2]>,
+    /// Whether the main window was maximized when last seen.
+    #[serde(default)]
+    pub window_maximized: bool,
 }
 
 impl Default for AppSettings {
@@ -334,6 +340,8 @@ impl Default for AppSettings {
             voice_tx_gain: default_mic_capture_gain(),
             voice_tx_lead_ms: default_voice_lead_ms(),
             voice_tx_tail_ms: default_voice_tail_ms(),
+            window_size: None,
+            window_maximized: false,
         }
     }
 }
@@ -4353,6 +4361,13 @@ impl ScuApp {
         // bottom panel whose separator is the native drag handle; the spectrum
         // fills the remaining top area.
         let panel_id = ui.id().with("panadapter-waterfall");
+        // Forget egui's cached panel height each frame so `panadapter_split`
+        // stays the source of truth. On the first frame of a session, applying
+        // the UI zoom factor forces egui to lay out against a placeholder 10k
+        // screen; the panel caches that huge height and clamps every later
+        // frame to the maximum, so a restarted app always showed the spectrum
+        // squashed to its minimum height instead of restoring the saved split.
+        ctx.data_mut(|d| d.remove::<egui::PanelState>(panel_id));
         let min_h = (SCALE_BAR_H + 40.0).min(full.height() * 0.5);
         let max_h = (full.height() - 40.0).max(min_h);
         let split = self.settings.panadapter_split.clamp(0.0, 1.0);
@@ -7281,6 +7296,8 @@ impl eframe::App for ScuApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.apply_appearance(&ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.remember_window_state(&ctx);
         self.handle_shortcuts(&ctx);
         self.ui_top(ui);
 
@@ -7357,6 +7374,32 @@ impl eframe::App for ScuApp {
 impl ScuApp {
     fn connected(&self) -> bool {
         self.handle.is_some()
+    }
+
+    /// Track the main window's user-chosen size and maximized state so they can
+    /// be restored on the next launch (flushed by `on_exit` / any settings save).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn remember_window_state(&mut self, ctx: &egui::Context) {
+        let viewport = ctx.input(|i| i.viewport().clone());
+        if let Some(maximized) = viewport.maximized {
+            self.settings.window_maximized = maximized;
+        }
+        // Ignore transient fullscreen/minimized sizes and the monitor-sized
+        // inner rect of a maximized window; keep the last normal window size.
+        let normal = viewport.fullscreen != Some(true)
+            && viewport.maximized != Some(true)
+            && viewport.minimized != Some(true);
+        if let Some(rect) = viewport.inner_rect.filter(|_| normal) {
+            let size = [rect.width(), rect.height()];
+            if size[0].is_finite()
+                && size[1].is_finite()
+                && size[0] > 0.0
+                && size[1] > 0.0
+                && self.settings.window_size != Some(size)
+            {
+                self.settings.window_size = Some(size);
+            }
+        }
     }
 
     /// Push theme/scale/accessibility changes to egui when any of them change.
@@ -8829,6 +8872,21 @@ fn save_config(config: &ConnectConfig) {
 #[cfg(not(target_arch = "wasm32"))]
 fn settings_path() -> Option<PathBuf> {
     Some(crate::paths::config_dir()?.join("settings.toml"))
+}
+
+/// Initial main-window inner size and maximized flag from the saved settings.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn initial_window_state() -> ([f32; 2], bool) {
+    const DEFAULT_SIZE: [f32; 2] = [1280.0, 820.0];
+    const MIN_SIZE: [f32; 2] = [900.0, 600.0];
+    let settings = load_settings().unwrap_or_default();
+    let size = settings
+        .window_size
+        .filter(|size| {
+            size.iter().all(|v| v.is_finite()) && size[0] >= MIN_SIZE[0] && size[1] >= MIN_SIZE[1]
+        })
+        .unwrap_or(DEFAULT_SIZE);
+    (size, settings.window_maximized)
 }
 
 #[cfg(not(target_arch = "wasm32"))]

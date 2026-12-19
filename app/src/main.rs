@@ -46,9 +46,11 @@ fn main() -> eframe::Result<()> {
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../static/icon.png"))
         .map(std::sync::Arc::new)
         .ok();
+    let (window_size, window_maximized) = app::initial_window_state();
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([1280.0, 820.0])
+        .with_inner_size(window_size)
         .with_min_inner_size([900.0, 600.0])
+        .with_maximized(window_maximized)
         .with_title("SCU-LAN10 Client");
     if let Some(icon) = icon {
         viewport = viewport.with_icon(icon);
