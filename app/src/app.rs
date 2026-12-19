@@ -98,6 +98,10 @@ pub struct AppSettings {
     /// Use the loopback TX preset instead of the local-microphone preset.
     #[serde(default)]
     pub tx_stream_enabled: bool,
+    /// Automatically select the TX source from the operating mode: microphone
+    /// for USB, loopback for the DATA modes.
+    #[serde(default = "default_true")]
+    pub follow_mode_tx_source: bool,
     #[serde(default)]
     pub tx_stream_device: Option<String>,
     /// Capture gain for the loopback TX preset.
@@ -284,6 +288,7 @@ impl Default for AppSettings {
             rx_stream_enabled: false,
             rx_stream_device: None,
             tx_stream_enabled: false,
+            follow_mode_tx_source: true,
             tx_stream_device: None,
             tx_stream_gain: default_mic_capture_gain(),
             vox_enabled: false,
@@ -1490,6 +1495,29 @@ impl ScuApp {
         }
     }
 
+    /// Follow the active mode's preferred TX source when enabled: USB uses the
+    /// microphone and the DATA modes use the loopback preset. Other modes leave
+    /// the current source untouched.
+    fn apply_tx_source_for_mode(&mut self, mode: Mode) {
+        if !self.settings.follow_mode_tx_source {
+            return;
+        }
+        let use_stream = if mode == Mode::Usb {
+            false
+        } else if mode.is_data() {
+            true
+        } else {
+            return;
+        };
+        if self.settings.tx_stream_enabled == use_stream {
+            return;
+        }
+        self.settings.tx_stream_enabled = use_stream;
+        save_settings(&self.settings);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.reopen_tx_input();
+    }
+
     /// Reopen the TX capture source after a preset or device change.
     #[cfg(not(target_arch = "wasm32"))]
     fn reopen_tx_input(&mut self) {
@@ -1958,6 +1986,9 @@ impl ScuApp {
                     let p1 = frame_vfo_sub(text, false);
                     let sub = md_vfo_sub(p1, self.rx_sub);
                     self.mode[sub as usize] = Some(mode);
+                    if sub == self.rx_sub {
+                        self.apply_tx_source_for_mode(mode);
+                    }
                 }
             }
             "PC" => {
@@ -2164,6 +2195,9 @@ impl ScuApp {
         // Apply locally so the dropdown updates immediately; the radio's `MD`
         // echo (or the next poll) confirms it.
         self.mode[sub as usize] = Some(mode);
+        if sub == self.rx_sub {
+            self.apply_tx_source_for_mode(mode);
+        }
         if let Some(handle) = &self.handle {
             let p1 = md_vfo_sub(sub, self.rx_sub);
             handle.send_cat(&scu_cat::set_mode_vfo(p1, mode));
@@ -2253,6 +2287,9 @@ impl ScuApp {
     /// recentred from the fresh reply ([`Self::finish_recentre`]).
     fn begin_vfo_switch(&mut self, sub: bool, local: bool) {
         self.rx_sub = sub;
+        if let Some(mode) = self.mode[sub as usize] {
+            self.apply_tx_source_for_mode(mode);
+        }
         self.recentre_pending = None;
         self.vfo_switch_local = local;
         // The waterfall history belongs to the previous VFO's frequency; drop
@@ -5689,6 +5726,22 @@ impl ScuApp {
                 self.settings.tx_stream_enabled = use_stream;
                 save_settings(&self.settings);
                 self.reopen_tx_input();
+            }
+            let mut follow = self.settings.follow_mode_tx_source;
+            if ui
+                .checkbox(&mut follow, "Auto-select source by mode")
+                .on_hover_text(
+                    "USB selects Microphone; DATA modes select Loopback. Other modes keep the current source.",
+                )
+                .changed()
+            {
+                self.settings.follow_mode_tx_source = follow;
+                save_settings(&self.settings);
+                if follow {
+                    if let Some(mode) = self.active_mode() {
+                        self.apply_tx_source_for_mode(mode);
+                    }
+                }
             }
         }
 

@@ -1776,6 +1776,14 @@ impl Mode {
         }
     }
 
+    /// True for the Yaesu `DATA-*` modes used with sound-card software.
+    pub fn is_data(self) -> bool {
+        matches!(
+            self,
+            Mode::DataL | Mode::DataU | Mode::DataFm | Mode::DataFmN
+        )
+    }
+
     pub const ALL: [Mode; 15] = [
         Mode::Lsb,
         Mode::Usb,
@@ -2145,6 +2153,17 @@ mod tests {
         assert_eq!(set_mode_vfo(false, Mode::DataU), "MD0C;");
         assert_eq!(read_mode_vfo(true), "MD1;");
         assert_eq!(parse_mode("MD12;"), Some(Mode::Usb));
+    }
+
+    #[test]
+    fn data_modes_are_classified() {
+        assert!(Mode::DataL.is_data());
+        assert!(Mode::DataU.is_data());
+        assert!(Mode::DataFm.is_data());
+        assert!(Mode::DataFmN.is_data());
+        assert!(!Mode::Usb.is_data());
+        assert!(!Mode::Lsb.is_data());
+        assert!(!Mode::Psk.is_data());
     }
 
     #[test]
