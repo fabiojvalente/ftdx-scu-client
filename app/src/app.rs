@@ -508,6 +508,46 @@ const RECONNECT_BASE_DELAY_SECS: u64 = 1;
 /// Maximum delay between automatic reconnect attempts.
 const RECONNECT_MAX_DELAY_SECS: u64 = 30;
 
+/// Settle time after the radio reports it has powered on before reconnecting.
+///
+/// The SCU-LAN10 accepts the session handshake while the transceiver is off,
+/// but its AUDIO/SCOPE channel setup is not applied. Re-establishing the
+/// session once the radio answers gives those channels a fresh handshake.
+const POWER_ON_RECONNECT_DELAY: Duration = Duration::from_millis(2000);
+
+/// Tracks when a live session was established while the radio was off.
+///
+/// A session opened against a powered-down transceiver still authenticates
+/// and keeps its CAT/keepalive channel alive, but never receives audio or
+/// scope until it is re-established after the radio powers up.
+#[derive(Debug, Default)]
+struct PowerSessionState {
+    reinit_needed: bool,
+}
+
+impl PowerSessionState {
+    fn on_connected(&mut self) {
+        self.reinit_needed = false;
+    }
+
+    fn on_power_on_requested(&mut self) {
+        self.reinit_needed = true;
+    }
+
+    /// Record a `PS` reply. Returns `true` when the radio has just reported
+    /// itself powered on and the session needs a fresh handshake.
+    fn on_power_reported(&mut self, on: bool) -> bool {
+        if on {
+            let needs_reinit = self.reinit_needed;
+            self.reinit_needed = false;
+            needs_reinit
+        } else {
+            self.reinit_needed = true;
+            false
+        }
+    }
+}
+
 /// Console log verbosity, applied live to the tracing subscriber.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum LogLevel {
@@ -610,6 +650,10 @@ pub struct ScuApp {
     reconnect_at: Option<Instant>,
     /// Consecutive automatic reconnect attempts, used for exponential backoff.
     reconnect_attempt: u32,
+    /// Power-on/session-setup tracking for the current connection.
+    power_session: PowerSessionState,
+    /// When to redial the session after the radio powered on.
+    power_reconnect_at: Option<Instant>,
 
     status: String,
     radio: Option<RadioModel>,
@@ -898,6 +942,8 @@ impl ScuApp {
             started: false,
             reconnect_at: None,
             reconnect_attempt: 0,
+            power_session: PowerSessionState::default(),
+            power_reconnect_at: None,
             status: "disconnected".into(),
             radio: None,
             radio_power: None,
@@ -1045,6 +1091,7 @@ impl ScuApp {
             return;
         }
         self.reconnect_at = None;
+        self.power_reconnect_at = None;
         save_config(&self.config);
         self.ensure_audio();
         self.sync_audio_sinks();
@@ -1084,6 +1131,7 @@ impl ScuApp {
     /// Cancel any scheduled reconnect and reset the backoff counter.
     fn clear_reconnect(&mut self) {
         self.reconnect_at = None;
+        self.power_reconnect_at = None;
         self.reconnect_attempt = 0;
     }
 
@@ -1711,6 +1759,7 @@ impl ScuApp {
                 self.handle = Some(handle);
                 self.connecting = false;
                 self.clear_reconnect();
+                self.power_session.on_connected();
                 self.scope_centered_sent = false;
                 self.meters = [None; 10];
                 self.meter_peak = [0.0; 10];
@@ -1999,6 +2048,16 @@ impl ScuApp {
             "PS" => {
                 if let Some(on) = scu_cat::parse_radio_power(text) {
                     self.radio_power = Some(on);
+                    if self.power_session.on_power_reported(on)
+                        && self.connected()
+                        && self.power_reconnect_at.is_none()
+                    {
+                        tracing::info!(
+                            "radio powered on; reconnecting to refresh audio/scope channels"
+                        );
+                        self.power_reconnect_at = Some(Instant::now() + POWER_ON_RECONNECT_DELAY);
+                        self.status = "radio powered on; reinitialising session...".into();
+                    }
                 }
             }
             "MG" => {
@@ -2389,6 +2448,12 @@ impl ScuApp {
     /// only way to bring it up remotely.
     fn set_radio_power(&mut self, on: bool) {
         self.radio_power = Some(on);
+        if on {
+            // Anything set up during the handshake while the radio was off
+            // (audio/scope streams, initial CAT queries) must be redone once
+            // the transceiver answers.
+            self.power_session.on_power_on_requested();
+        }
         let command = scu_cat::set_radio_power(on);
         if let Some(handle) = &self.handle {
             handle.send_cat(command);
@@ -2588,6 +2653,7 @@ impl ScuApp {
                     cf,
                     "SM0;",
                     "PC;",
+                    "PS;",
                     "MG;",
                     "AC;",
                     "RT;",
@@ -7319,6 +7385,15 @@ impl eframe::App for ScuApp {
             }
         }
         self.drain_engine();
+        if let Some(at) = self.power_reconnect_at {
+            if Instant::now() >= at && !self.connecting {
+                self.power_reconnect_at = None;
+                if self.engine_rx.is_some() {
+                    self.disconnect();
+                    self.connect(ctx.clone());
+                }
+            }
+        }
         if let Some(at) = self.reconnect_at {
             if !self.connecting && self.engine_rx.is_none() && Instant::now() >= at {
                 self.connect(ctx.clone());
@@ -9013,7 +9088,36 @@ fn save_settings(settings: &AppSettings) {
 #[cfg(test)]
 mod tests {
     use super::parse_frequency_text as parse;
-    use super::{format_hz_label, frame_vfo_sub, md_vfo_sub, scope_axis_span_hz, snap_hz};
+    use super::{
+        format_hz_label, frame_vfo_sub, md_vfo_sub, scope_axis_span_hz, snap_hz, PowerSessionState,
+    };
+
+    #[test]
+    fn powering_on_after_an_off_session_reconnects_once() {
+        let mut state = PowerSessionState::default();
+        // Connected while the radio was off.
+        state.on_connected();
+        assert!(!state.on_power_reported(false));
+        assert!(!state.on_power_reported(false));
+        // The radio comes up: reconnect exactly once.
+        assert!(state.on_power_reported(true));
+        assert!(!state.on_power_reported(true));
+    }
+
+    #[test]
+    fn power_on_requested_from_the_app_reconnects_when_radio_answers() {
+        let mut state = PowerSessionState::default();
+        state.on_power_on_requested();
+        assert!(state.on_power_reported(true));
+        assert!(!state.on_power_reported(true));
+    }
+
+    #[test]
+    fn normal_on_session_does_not_reconnect() {
+        let mut state = PowerSessionState::default();
+        state.on_connected();
+        assert!(!state.on_power_reported(true));
+    }
 
     #[test]
     fn scope_axis_uses_measured_uniform_span() {
