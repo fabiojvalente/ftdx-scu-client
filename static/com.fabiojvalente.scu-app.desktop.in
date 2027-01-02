@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=SCU-LAN10 Client
+Comment=Yaesu SCU-LAN10 client
+Exec=@EXEC@
+Icon=@ICON@
+Terminal=false
+Categories=Network;HamRadio;
+StartupWMClass=scu-app

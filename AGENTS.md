@@ -3,7 +3,8 @@
 ## Build & run
 
 ```sh
-make run          # native desktop app (cargo run --release -p scu-app)
+make run          # native desktop app (cargo run --release -p scu-app; installs desktop entry on Linux)
+make desktop      # install ~/.local/share/applications/com.fabiojvalente.scu-app.desktop
 make web          # WebAssembly bundle into app/dist/ (runs scripts/build-web.sh)
 make serve        # web bundle + python3 http.server :8080
 make bridge       # ws<->udp relay for browser build
@@ -42,6 +43,7 @@ Binary entrypoints:
 
 - **Tokio** workspace dep is wasm-safe (`rt`, `time`, `sync`, `macros` only). `net` and `rt-multi-thread` are added per-target via `[target.'cfg(not(target_arch = "wasm32"))'.dependencies]`.
 - **`std::time::Instant::now()`** panics on `wasm32-unknown-unknown`. Use `web-time::Instant` in code reachable by the browser build.
+- **Linux/Wayland global PTT shortcut** uses the XDG `GlobalShortcuts` portal (`ashpd`), not `global-hotkey` (X11-only). The portal requires an `app id` resolved from an installed `com.fabiojvalente.scu-app.desktop`; `make desktop` installs it (`make run` depends on it on Linux). Keep `DESKTOP_ID` in the `Makefile`, `static/com.fabiojvalente.scu-app.desktop.in`, and `APP_ID` in `app/src/hotkeys.rs` in sync. Without the entry the portal fails with `An app id is required`.
 - **macOS packaging** (`scripts/package-macos.sh`) uses only OS-shipped tools. A universal build needs both `aarch64-apple-darwin` and `x86_64-apple-darwin` targets.
 - **WebAssembly** needs `wasm-bindgen-cli` matching the `wasm-bindgen` crate version (currently `0.2.129` — verify in `Cargo.lock`).
 - **DYLD_FALLBACK_LIBRARY_PATH** workaround for macOS wasm linker in `scripts/build-web.sh`.

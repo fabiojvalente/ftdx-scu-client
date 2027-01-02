@@ -7018,6 +7018,28 @@ impl ScuApp {
                 ui.label(egui::RichText::new(text).monospace().strong().color(color));
             });
 
+            if self.hotkeys.backend() == "wayland" {
+                if let Some(trigger) = self.hotkeys.trigger_description() {
+                    ui.horizontal(|ui| {
+                        ui.label("Bound by desktop:");
+                        ui.label(
+                            egui::RichText::new(trigger)
+                                .monospace()
+                                .color(theme::accent()),
+                        );
+                    });
+                }
+                ui.label(
+                    egui::RichText::new(
+                        "On Wayland the desktop environment owns the shortcut: the \
+                         recorded key is a suggestion, and the final binding is managed \
+                         in System Settings (Shortcuts).",
+                    )
+                    .small()
+                    .color(theme::text_faint()),
+                );
+            }
+
             if self.recording_hotkey {
                 ui.horizontal(|ui| {
                     ui.label(

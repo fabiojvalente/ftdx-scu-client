@@ -10,10 +10,18 @@ WEB_DIR := app/dist
 DIST_DIR ?= dist
 PORT ?= 8080
 UNAME_S := $(shell uname -s)
+# Wayland's GlobalShortcuts portal attributes shortcuts to an app id, which the
+# portal resolves from a matching desktop entry. Keep these in sync with
+# APP_ID in app/src/hotkeys.rs.
+DESKTOP_ID := com.fabiojvalente.scu-app
+DESKTOP_DIR ?= $(HOME)/.local/share/applications
+APP_BIN := $(CURDIR)/target/release/$(APP)
+APP_ICON := $(CURDIR)/static/icon.png
+DESKTOP_TEMPLATE := static/$(DESKTOP_ID).desktop.in
 
 .DEFAULT_GOAL := help
 
-.PHONY: help native run bridge rigctld web web-trunk serve test fmt lint clean check-macos app dmg
+.PHONY: help native desktop run bridge rigctld web web-trunk serve test fmt lint clean check-macos app dmg
 
 help: ## Show this help
 	@printf "SCU-LAN10 Client targets:\n\n"
@@ -23,7 +31,18 @@ help: ## Show this help
 native: ## Build the native desktop app (release)
 	$(CARGO) build --release -p $(APP)
 
-run: ## Build and run the native desktop app
+desktop: native ## Install the Linux desktop entry used by the Wayland shortcut portal
+	@if [ "$(UNAME_S)" = "Linux" ]; then \
+		mkdir -p "$(DESKTOP_DIR)"; \
+		sed -e 's|@EXEC@|$(APP_BIN)|g' -e 's|@ICON@|$(APP_ICON)|g' \
+			"$(DESKTOP_TEMPLATE)" > "$(DESKTOP_DIR)/$(DESKTOP_ID).desktop"; \
+		if command -v update-desktop-database >/dev/null 2>&1; then \
+			update-desktop-database "$(DESKTOP_DIR)" >/dev/null 2>&1 || true; \
+		fi; \
+		echo "installed $(DESKTOP_DIR)/$(DESKTOP_ID).desktop"; \
+	fi
+
+run: desktop ## Build and run the native desktop app
 	$(CARGO) run --release -p $(APP)
 
 check-macos:

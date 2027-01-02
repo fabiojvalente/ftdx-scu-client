@@ -114,7 +114,15 @@ make web        # build the browser (WebAssembly) bundle into app/dist/
 make serve      # build the web bundle and serve it on :8080
 make bridge     # run the WebSocket <-> UDP bridge the browser build needs
 make test       # run the workspace test suite
+make desktop    # install the Linux .desktop entry used by the Wayland shortcut portal
 ```
+
+On Linux/Wayland the global PTT shortcut goes through the XDG
+`GlobalShortcuts` portal, which attributes shortcuts to an `app id` resolved
+from an installed `com.fabiojvalente.scu-app.desktop` entry. `make run`
+installs it automatically (`make desktop` does it explicitly); running the
+binary directly without it leaves the shortcut failing with `An app id is
+required`.
 
 ### Native desktop app
 
